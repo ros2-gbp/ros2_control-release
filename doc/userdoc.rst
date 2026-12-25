@@ -55,6 +55,40 @@ Parameters
 .. generate_parameter_library_default::
   ../src/controller_manager_parameters.yaml
 
+Controller Parameters
+^^^^^^^^^^^^^^^^^^^^^
+
+The following parameters are declared by ``controller_interface`` on the node of every controller,
+independent of whether it runs synchronously or :ref:`asynchronously <running_controllers_asynchronously>`.
+``update_rate``, ``is_async`` and ``remap.*`` are read during the configure transition; ``type`` is declared read-only for documentation and validation of the parameter file only.
+
+.. generate_parameter_library_details::
+  ../../controller_interface/src/controller_interface_parameters.yaml
+
+
+Remapping Controller Interfaces
+-------------------------------
+A controller can claim a different interface than the one it requests, without any change in the controller.
+For example, a controller that commands ``joint1/effort`` can drive hardware that exports ``joint1/torque``.
+Set the ``remap.command_interfaces`` and ``remap.state_interfaces`` :ref:`controller parameters <doc/ros2_control/controller_manager/doc/userdoc:controller parameters>` in the controller's namespace; they are read when the controller is configured.
+
+.. code-block:: yaml
+
+  effort_controller:
+    ros__parameters:
+      joints: ["joint1"]
+      remap:
+        command_interfaces: ["joint1/effort:=joint1/torque"]
+        state_interfaces: ["joint1/effort:=joint1/torque"]
+
+The loaned interfaces report the requested name from ``get_name()``, ``get_prefix_name()`` and ``get_interface_name()``,
+so the controller sees ``joint1/effort``. ``get_handle_name()`` returns the claimed name, here ``joint1/torque``.
+Resource conflicts and ``list_controllers`` use the claimed name.
+
+Remapping is only supported for the ``INDIVIDUAL`` and ``INDIVIDUAL_BEST_EFFORT`` interface configuration types; for ``INDIVIDUAL_BEST_EFFORT`` the availability of the target is checked.
+Configuring the controller fails if an entry is malformed (the target must be ``<prefix>/<interface>``), an interface is remapped twice, a remapped name is not requested by the controller, two requested names resolve to the same interface, or the controller uses the ``ALL`` or ``REGEX`` configuration type. Swapping two requested interfaces is allowed.
+The data type of the target is not checked; make sure it is the one the controller expects.
+
 
 Determinism
 -----------
@@ -267,7 +301,7 @@ There are two scripts to interact with controller manager from launch files:
 .. code-block:: console
 
     $ ros2 run controller_manager spawner -h
-    usage: spawner [-h] [-c CONTROLLER_MANAGER] [-p PARAM_FILE] [--load-only] [--inactive] [--reconfigure] [-u] [--controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT] [--switch-timeout SWITCH_TIMEOUT] [--service-call-timeout SERVICE_CALL_TIMEOUT] [--activate-as-group] [--switch-asap | --no-switch-asap] [--controller-ros-args CONTROLLER_ROS_ARGS] controller_names [controller_names ...]
+    usage: spawner [-h] [-c CONTROLLER_MANAGER] [-p PARAM_FILE] [--load-only] [--inactive] [--reconfigure] [-u] [--unload-on-configure-failure | --no-unload-on-configure-failure] [--controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT] [--switch-timeout SWITCH_TIMEOUT] [--service-call-timeout SERVICE_CALL_TIMEOUT] [--activate-as-group] [--switch-asap | --no-switch-asap] [--controller-ros-args CONTROLLER_ROS_ARGS] controller_names [controller_names ...]
 
     positional arguments:
       controller_names      List of controllers
@@ -282,6 +316,8 @@ There are two scripts to interact with controller manager from launch files:
       --inactive            Load and configure the controller, however do not activate them
       --reconfigure         Cleanup and configure the controller again
       -u, --unload-on-kill  Wait until this application is interrupted (SIGINT or SIGTERM) and deactivate/unload controllers
+      --unload-on-configure-failure, --no-unload-on-configure-failure
+                            Unload the controller if it fails to configure, so it can be spawned again with fixed parameters
       --controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT
                             Time to wait for the controller manager service to be available
       --switch-timeout SWITCH_TIMEOUT
@@ -300,6 +336,10 @@ There are two scripts to interact with controller manager from launch files:
 
     With ``--unload-on-kill``, the first SIGINT or SIGTERM starts the deactivate/unload sequence and any further
     SIGINT/SIGTERM is ignored until it finishes, so pressing Ctrl-C repeatedly cannot leave controllers loaded.
+
+    By default, the spawner unloads a controller that fails to configure before exiting with an error, so it can be
+    spawned again after the parameters are fixed. With ``--no-unload-on-configure-failure``, the controller stays loaded
+    in the ``unconfigured`` state; spawning it again then does not reload the parameter files.
 
 .. note::
   If a single parameter file is used for multiple controllers, the spawner will automatically forward the resolved path(s) to each controller. The following methods are recommended:
@@ -354,7 +394,7 @@ The ``spawner`` now supports per controller arguments, while parsing the argumen
     Usage: spawner [global_options] --controller <name> [controller_options] --controller <name> ...
 
     Global Options:
-    usage: spawner [-c CONTROLLER_MANAGER] [--controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT] [--switch-timeout SWITCH_TIMEOUT] [--service-call-timeout SERVICE_CALL_TIMEOUT] [--activate-as-group] [--switch-asap | --no-switch-asap] [-u] [-h]
+    usage: spawner [-c CONTROLLER_MANAGER] [--controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT] [--switch-timeout SWITCH_TIMEOUT] [--service-call-timeout SERVICE_CALL_TIMEOUT] [--activate-as-group] [--switch-asap | --no-switch-asap] [-u] [--unload-on-configure-failure | --no-unload-on-configure-failure] [-h]
 
     options:
       -c CONTROLLER_MANAGER, --controller-manager CONTROLLER_MANAGER
@@ -369,6 +409,8 @@ The ``spawner`` now supports per controller arguments, while parsing the argumen
       --switch-asap, --no-switch-asap
                             Switch controllers as soon as possible
       -u, --unload-on-kill  Deactivate the active controllers and unload them on SIGINT or SIGTERM
+      --unload-on-configure-failure, --no-unload-on-configure-failure
+                            Unload the controller if it fails to configure, so it can be spawned again with fixed parameters
       -h, --help            Show help
 
     Controller Options:
@@ -512,6 +554,10 @@ Entries are matched against the controller's fully qualified name with the same 
                             Time to wait for the controller manager
       --activate            Activates the given components. Note: Components are by default configured before activated.
       --configure           Configures the given components.
+
+After processing all requested components, the spawner exits with code 0 if every component reached the requested state.
+Missing components and failed transitions produce a nonzero exit code, including when the service
+reports success but returns a different state. The remaining components are still attempted.
 
 
 Color Output Handling
