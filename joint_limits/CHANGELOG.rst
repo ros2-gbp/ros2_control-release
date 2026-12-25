@@ -2,6 +2,11 @@
 Changelog for package joint_limits
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.55.0 (2026-12-25)
+-------------------
+* Export all symbols on Windows (humble) (`#3867 <https://github.com/ros-controls/ros2_control/issues/3867>`_)
+* Contributors: Christoph Fröhlich
+
 2.54.4 (2026-11-02)
 -------------------
 
