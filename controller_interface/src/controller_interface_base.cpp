@@ -25,9 +25,12 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "controller_interface/controller_interface_parameters.hpp"
 #include "hardware_interface/introspection.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 #include "rclcpp/logging.hpp"
@@ -41,11 +44,55 @@ struct ControllerInterfaceBase::ControllerInterfaceBaseImpl
   std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node_;
   std::unique_ptr<realtime_tools::AsyncFunctionHandler<return_type>> async_handler_;
   bool is_async_ = false;
+  std::shared_ptr<controller_interface_base::ParamListener> param_listener_;
   controller_interface::ControllerInterfaceParams ctrl_itf_params_;
   std::atomic_bool skip_async_triggers_ = false;
   ControllerUpdateStats trigger_stats_;
   mutable std::atomic<uint8_t> lifecycle_id_ = lifecycle_msgs::msg::State::PRIMARY_STATE_UNKNOWN;
+  std::unordered_map<std::string, std::string> command_interfaces_remap_;
+  std::unordered_map<std::string, std::string> state_interfaces_remap_;
 };
+
+namespace
+{
+/// Parse "<requested>:=<target>" entries; returns false and logs on malformed or duplicate keys.
+bool parse_remap(
+  const rclcpp::Logger & logger, const std::string & param_name,
+  const std::vector<std::string> & entries, std::unordered_map<std::string, std::string> & remap)
+{
+  remap.clear();
+  constexpr std::string_view separator = ":=";
+  for (const auto & entry : entries)
+  {
+    const auto pos = entry.find(separator);
+    const auto target_pos = pos + separator.size();
+    // the target must be '<prefix>/<interface>', as the controller manager splits it at '/'
+    if (
+      pos == std::string::npos || pos == 0 || target_pos >= entry.size() ||
+      entry.find('/', target_pos) == std::string::npos || entry[target_pos] == '/' ||
+      entry.back() == '/')
+    {
+      RCLCPP_ERROR(
+        logger, "Invalid entry '%s' in '%s', expected '<requested>:=<prefix>/<interface>'.",
+        entry.c_str(), param_name.c_str());
+      return false;
+    }
+    const auto [it, inserted] =
+      remap.emplace(entry.substr(0, pos), entry.substr(pos + separator.size()));
+    if (!inserted)
+    {
+      RCLCPP_ERROR(
+        logger, "Interface '%s' is remapped more than once in '%s'.", it->first.c_str(),
+        param_name.c_str());
+      return false;
+    }
+    RCLCPP_INFO(
+      logger, "Remapping '%s' to '%s' (%s).", it->first.c_str(), it->second.c_str(),
+      param_name.c_str());
+  }
+  return true;
+}
+}  // namespace
 
 ControllerInterfaceBase::ControllerInterfaceBase()
 : impl_(std::make_unique<ControllerInterfaceBaseImpl>())
@@ -109,10 +156,27 @@ return_type ControllerInterfaceBase::init(
 
   try
   {
-    // no rclcpp::ParameterValue unsigned int specialization
-    auto_declare<int>("update_rate", static_cast<int>(params.controller_manager_update_rate));
-    auto_declare<bool>("is_async", false);
-    auto_declare<int>("thread_priority", -100);
+    // With automatically_declare_parameters_from_overrides, the overrides are already declared
+    // without the generated descriptors, and the ParamListener skips declared parameters.
+    // Undeclare them so that it declares them again from the overrides, with its descriptors.
+    for (const auto & name : {"update_rate", "is_async", "type"})
+    {
+      if (impl_->node_->has_parameter(name))
+      {
+        impl_->node_->undeclare_parameter(name);
+      }
+    }
+    impl_->param_listener_ =
+      std::make_shared<controller_interface_base::ParamListener>(impl_->node_);
+    // GPL defaults are static: report the controller manager's rate unless the user set one
+    if (!impl_->node_->get_node_parameters_interface()->get_parameter_overrides().count(
+          "update_rate"))
+    {
+      impl_->node_->set_parameter(
+        rclcpp::Parameter(
+          "update_rate",
+          static_cast<int64_t>(impl_->ctrl_itf_params_.controller_manager_update_rate)));
+    }
   }
   catch (const std::exception & e)
   {
@@ -201,9 +265,10 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
 {
   impl_->lifecycle_id_.store(this->get_lifecycle_state().id(), std::memory_order_release);
   auto & params = impl_->ctrl_itf_params_;
+  const auto base_params = impl_->param_listener_->get_params();
   if (get_lifecycle_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED)
   {
-    const auto update_rate = get_node()->get_parameter("update_rate").as_int();
+    const auto update_rate = base_params.update_rate;
     if (update_rate < 0)
     {
       RCLCPP_ERROR(get_node()->get_logger(), "Update rate cannot be a negative value!");
@@ -245,23 +310,24 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
         params.update_rate = achievable_hz;
       }
     }
-    impl_->is_async_ = get_node()->get_parameter("is_async").as_bool();
+    impl_->is_async_ = base_params.is_async;
+
+    const auto & logger = get_node()->get_logger();
+    if (
+      !parse_remap(
+        logger, "remap.command_interfaces", base_params.remap.command_interfaces,
+        impl_->command_interfaces_remap_) ||
+      !parse_remap(
+        logger, "remap.state_interfaces", base_params.remap.state_interfaces,
+        impl_->state_interfaces_remap_))
+    {
+      return get_lifecycle_state();
+    }
   }
   if (impl_->is_async_)
   {
     realtime_tools::AsyncFunctionHandlerParams async_params;
     async_params.thread_priority = 50;  // default value
-    const int thread_priority_param =
-      static_cast<int>(get_node()->get_parameter("thread_priority").as_int());
-    if (thread_priority_param >= 0 && thread_priority_param <= 99)
-    {
-      async_params.thread_priority = thread_priority_param;
-      RCLCPP_WARN(
-        get_node()->get_logger(),
-        "The parsed 'thread_priority' parameter will be deprecated and not be functional from "
-        "ROS 2 Lyrical Luth release. Please use the 'async_parameters.thread_priority' parameter "
-        "instead.");
-    }
     async_params.initialize(impl_->node_, "async_parameters.");
     if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::DETACHED)
     {
@@ -454,6 +520,18 @@ void ControllerInterfaceBase::enable_introspection(bool enable)
   {
     stats_registrations_.disableAll();
   }
+}
+
+const std::unordered_map<std::string, std::string> &
+ControllerInterfaceBase::get_command_interfaces_remap() const
+{
+  return impl_->command_interfaces_remap_;
+}
+
+const std::unordered_map<std::string, std::string> &
+ControllerInterfaceBase::get_state_interfaces_remap() const
+{
+  return impl_->state_interfaces_remap_;
 }
 
 }  // namespace controller_interface
