@@ -1,0 +1,12 @@
+Source: ros-lyrical-controller-manager-testing
+Section: misc
+Priority: optional
+Maintainer: "Bence Magyar" <bence.magyar.robotics@gmail.com>
+Build-Depends: debhelper (>= 9.0.0), ros-lyrical-ament-cmake, ros-lyrical-ament-cmake-pytest <!nocheck>, ros-lyrical-ament-cmake-python, ros-lyrical-ros-workspace
+Homepage: https://index.ros.org/p/controller_manager_testing/#lyrical
+Standards-Version: 3.9.2
+
+Package: ros-lyrical-controller-manager-testing
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, ros-lyrical-controller-manager-msgs, ros-lyrical-launch-testing-ros, ros-lyrical-rclpy, ros-lyrical-sensor-msgs, ros-lyrical-ros-workspace
+Description: Helpers for launch tests of ros2_control setups, e.g., to check that controllers are running
