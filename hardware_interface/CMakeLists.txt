@@ -82,6 +82,9 @@ if(BUILD_TESTING)
   ament_add_gmock(test_joint_handle test/test_handle.cpp)
   target_link_libraries(test_joint_handle hardware_interface)
 
+  ament_add_gmock(test_loaned_interfaces test/test_loaned_interfaces.cpp)
+  target_link_libraries(test_loaned_interfaces hardware_interface)
+
   # Test helper methods
   ament_add_gmock(test_helpers test/test_helpers.cpp)
   target_link_libraries(test_helpers hardware_interface)
@@ -122,7 +125,7 @@ if(BUILD_TESTING)
 
   ament_add_gmock(test_generic_system test/mock_components/test_generic_system.cpp)
   target_include_directories(test_generic_system PRIVATE include)
-  target_link_libraries(test_generic_system hardware_interface ros2_control_test_assets::ros2_control_test_assets)
+  target_link_libraries(test_generic_system hardware_interface mock_components ros2_control_test_assets::ros2_control_test_assets)
 endif()
 
 install(
