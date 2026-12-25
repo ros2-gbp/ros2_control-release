@@ -14,7 +14,13 @@
 #include "test_pose_sensor.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <tuple>
+#include <vector>
 
 void PoseSensorTest::SetUp()
 {
@@ -48,22 +54,29 @@ TEST_F(PoseSensorTest, validate_all)
   std::vector<std::string> interface_names = pose_sensor_->get_state_interface_names();
 
   // Assign values to position
-  hardware_interface::StateInterface position_x{
-    sensor_name_, interface_names_[0], &position_values_[0]};
-  hardware_interface::StateInterface position_y{
-    sensor_name_, interface_names_[1], &position_values_[1]};
-  hardware_interface::StateInterface position_z{
-    sensor_name_, interface_names_[2], &position_values_[2]};
+  auto position_x =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, interface_names_[0]);
+  std::ignore = position_x->set_value(position_values_[0]);
+  auto position_y =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, interface_names_[1]);
+  std::ignore = position_y->set_value(position_values_[1]);
+  auto position_z =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, interface_names_[2]);
+  std::ignore = position_z->set_value(position_values_[2]);
 
   // Assign values to orientation
-  hardware_interface::StateInterface orientation_x{
-    sensor_name_, interface_names_[3], &orientation_values_[0]};
-  hardware_interface::StateInterface orientation_y{
-    sensor_name_, interface_names_[4], &orientation_values_[1]};
-  hardware_interface::StateInterface orientation_z{
-    sensor_name_, interface_names_[5], &orientation_values_[2]};
-  hardware_interface::StateInterface orientation_w{
-    sensor_name_, interface_names_[6], &orientation_values_[3]};
+  auto orientation_x =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, interface_names_[3]);
+  std::ignore = orientation_x->set_value(orientation_values_[0]);
+  auto orientation_y =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, interface_names_[4]);
+  std::ignore = orientation_y->set_value(orientation_values_[1]);
+  auto orientation_z =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, interface_names_[5]);
+  std::ignore = orientation_z->set_value(orientation_values_[2]);
+  auto orientation_w =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, interface_names_[6]);
+  std::ignore = orientation_w->set_value(orientation_values_[3]);
 
   // Create state interface vector in jumbled order
   std::vector<hardware_interface::LoanedStateInterface> temp_state_interfaces;
@@ -99,4 +112,42 @@ TEST_F(PoseSensorTest, validate_all)
   // Release state interfaces
   pose_sensor_->release_interfaces();
   ASSERT_EQ(pose_sensor_->state_interfaces_.size(), 0);
+}
+
+TEST_F(PoseSensorTest, unavailable_field_starts_as_nan_and_keeps_its_last_value)
+{
+  semantic_components::PoseSensor sensor(sensor_name_);
+  std::vector<hardware_interface::StateInterface::SharedPtr> states;
+  std::vector<hardware_interface::LoanedStateInterface> interfaces;
+  for (const auto & name : interface_names_)
+  {
+    auto state = std::make_shared<hardware_interface::StateInterface>(sensor_name_, name);
+    ASSERT_TRUE(state->set_value(2.0));
+    interfaces.emplace_back(state);
+    states.push_back(state);
+  }
+  ASSERT_TRUE(sensor.assign_loaned_state_interfaces(interfaces));
+
+  geometry_msgs::msg::Pose message;
+  auto read_with_unavailable_field = [&]()
+  {
+    // Release the lock before joining the reader if it unexpectedly blocks.
+    std::future<bool> result;
+    std::scoped_lock lock(states[3]->get_mutex());
+    result =
+      std::async(std::launch::async, [&]() { return sensor.get_values_as_message(message); });
+    return result.wait_for(std::chrono::seconds(5)) == std::future_status::ready && result.get();
+  };
+  ASSERT_TRUE(read_with_unavailable_field());
+  EXPECT_TRUE(std::isnan(message.orientation.x));
+  EXPECT_DOUBLE_EQ(message.orientation.y, 2.0);
+
+  ASSERT_TRUE(sensor.get_values_as_message(message));
+  EXPECT_DOUBLE_EQ(message.orientation.x, 2.0);
+
+  ASSERT_TRUE(states[3]->set_value(3.0));
+  ASSERT_TRUE(read_with_unavailable_field());
+  EXPECT_DOUBLE_EQ(message.orientation.x, 2.0);
+  ASSERT_TRUE(sensor.get_values_as_message(message));
+  EXPECT_DOUBLE_EQ(message.orientation.x, 3.0);
 }

@@ -13,7 +13,6 @@ set(THIS_PACKAGE_INCLUDE_DEPENDS
   fmt
   generate_parameter_library
   hardware_interface
-  libstatistics_collector
   lifecycle_msgs
   pluginlib
   rcl
@@ -39,7 +38,6 @@ generate_parameter_library(controller_manager_parameters
 add_library(controller_manager SHARED
   src/controller_manager.cpp
 )
-target_compile_features(controller_manager PUBLIC cxx_std_17)
 target_include_directories(controller_manager PUBLIC
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include/controller_manager>
@@ -54,7 +52,6 @@ target_link_libraries(controller_manager PUBLIC
                       rclcpp::rclcpp
                       rclcpp_lifecycle::rclcpp_lifecycle
                       realtime_tools::realtime_tools
-                      libstatistics_collector::libstatistics_collector
                       fmt::fmt
                       ${std_msgs_TARGETS}
                       ${controller_manager_msgs_TARGETS}
@@ -192,6 +189,15 @@ if(BUILD_TESTING)
   )
   set_tests_properties(test_controller_manager_srvs PROPERTIES TIMEOUT 120)
 
+  ament_add_gmock(test_controller_manager_periodicity_diagnostics
+    test/test_controller_manager_periodicity_diagnostics.cpp
+  )
+  target_link_libraries(test_controller_manager_periodicity_diagnostics
+    controller_manager
+    test_controller
+    ros2_control_test_assets::ros2_control_test_assets
+  )
+
   ament_add_gmock(test_controller_manager_urdf_passing
     test/test_controller_manager_urdf_passing.cpp
   )
@@ -228,6 +234,16 @@ if(BUILD_TESTING)
     DESTINATION lib
   )
 
+  ament_add_gmock(test_interface_remapping
+    test/test_interface_remapping.cpp
+    APPEND_ENV AMENT_PREFIX_PATH=${ament_index_build_path}_$<CONFIG>
+  )
+  target_link_libraries(test_interface_remapping
+    controller_manager
+    test_controller
+    ros2_control_test_assets::ros2_control_test_assets
+  )
+
   ament_add_gmock(test_release_interfaces
     test/test_release_interfaces.cpp
     APPEND_ENV AMENT_PREFIX_PATH=${ament_index_build_path}_$<CONFIG>
@@ -242,7 +258,7 @@ if(BUILD_TESTING)
 
   ament_add_gmock(test_spawner_unspawner
     test/test_spawner_unspawner.cpp
-    TIMEOUT 180
+    TIMEOUT 240
   )
   target_link_libraries(test_spawner_unspawner
     controller_manager
@@ -266,15 +282,6 @@ if(BUILD_TESTING)
     test_advanced_spawner
     PRIVATE PARAMETERS_FILE_PATH="${CMAKE_CURRENT_LIST_DIR}/test/")
 
-  ament_add_gmock(test_controller_manager_with_resource_manager
-    test/test_controller_manager_with_resource_manager.cpp
-  )
-  target_link_libraries(test_controller_manager_with_resource_manager
-    controller_manager
-    hardware_interface::hardware_interface
-    ros2_control_test_assets::ros2_control_test_assets
-  )
-
   ament_add_gmock(test_hardware_spawner
     test/test_hardware_spawner.cpp
     TIMEOUT 120
@@ -295,6 +302,15 @@ if(BUILD_TESTING)
     ${controller_manager_msgs_TARGETS}
   )
 
+  ament_add_gmock(test_controller_manager_with_resource_manager
+  test/test_controller_manager_with_resource_manager.cpp
+  )
+  target_link_libraries(test_controller_manager_with_resource_manager
+    controller_manager
+    hardware_interface::hardware_interface
+    ros2_control_test_assets::ros2_control_test_assets
+  )
+
   ament_add_gmock(test_sleeping_policies
     test/test_sleeping_policies.cpp
     src/sleeping_policies.cpp
@@ -310,7 +326,7 @@ if(BUILD_TESTING)
   install(FILES test/test_ros2_control_node.yaml
     DESTINATION test)
   ament_add_pytest_test(test_ros2_control_node test/test_ros2_control_node_launch.py)
-  ament_add_pytest_test(test_test_utils test/test_test_utils.py)
+  ament_add_pytest_test(test_test_utils_shim test/test_test_utils_shim.py)
   ament_add_pytest_test(test_param_file_parsing test/test_param_file_parsing.py)
   ament_add_pytest_test(test_hardware_spawner_exit_status test/test_hardware_spawner_exit_status.py)
 

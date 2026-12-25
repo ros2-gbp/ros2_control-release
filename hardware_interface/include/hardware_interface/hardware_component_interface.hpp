@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "control_msgs/msg/hardware_status.hpp"
 #include "hardware_interface/component_parser.hpp"
 #include "hardware_interface/handle.hpp"
 #include "hardware_interface/hardware_info.hpp"
@@ -48,6 +49,8 @@
 #include "rclcpp_lifecycle/node_interfaces/lifecycle_node_interface.hpp"
 #include "rclcpp_lifecycle/state.hpp"
 #include "realtime_tools/async_function_handler.hpp"
+#include "realtime_tools/realtime_publisher.hpp"
+#include "realtime_tools/realtime_thread_safe_box.hpp"
 
 namespace hardware_interface
 {
@@ -81,48 +84,6 @@ public:
   /// Initialization of the hardware interface from data parsed from the robot's URDF and also the
   /// clock and logger interfaces.
   /**
-   * \param[in] hardware_info structure with data from URDF.
-   * \param[in] logger Logger for the hardware component.
-   * \param[in] clock_interface pointer to the clock interface.
-   * \returns CallbackReturn::SUCCESS if required data are provided and can be parsed.
-   * \returns CallbackReturn::ERROR if any error happens or data are missing.
-   */
-  [[deprecated("Use init(HardwareInfo, rclcpp::Logger, rclcpp::Clock::SharedPtr) instead.")]]
-  CallbackReturn init(
-    const HardwareInfo & hardware_info, rclcpp::Logger logger,
-    rclcpp::node_interfaces::NodeClockInterface::SharedPtr clock_interface)
-  {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    return this->init(hardware_info, logger, clock_interface->get_clock());
-#pragma GCC diagnostic pop
-  }
-
-  /// Initialization of the hardware interface from data parsed from the robot's URDF and also the
-  /// clock and logger interfaces.
-  /**
-   * \param[in] hardware_info structure with data from URDF.
-   * \param[in] clock pointer to the resource manager clock.
-   * \param[in] logger Logger for the hardware component.
-   * \returns CallbackReturn::SUCCESS if required data are provided and can be parsed.
-   * \returns CallbackReturn::ERROR if any error happens or data are missing.
-   */
-  [[deprecated(
-    "Replaced by CallbackReturn init(const hardware_interface::HardwareComponentParams & "
-    "params). Initialization is handled by the Framework.")]]
-  CallbackReturn init(
-    const HardwareInfo & hardware_info, rclcpp::Logger logger, rclcpp::Clock::SharedPtr clock)
-  {
-    hardware_interface::HardwareComponentParams params;
-    params.hardware_info = hardware_info;
-    params.clock = clock;
-    params.logger = logger;
-    return init(params);
-  };
-
-  /// Initialization of the hardware interface from data parsed from the robot's URDF and also the
-  /// clock and logger interfaces.
-  /**
    * \param[in] params  A struct of type HardwareComponentParams containing all necessary
    * parameters for initializing this specific hardware component,
    * including its HardwareInfo, a dedicated logger, a clock, and a
@@ -134,14 +95,29 @@ public:
    */
   CallbackReturn init(const hardware_interface::HardwareComponentParams & params);
 
-  /// Initialization of the hardware interface from data parsed from the robot's URDF.
+  /// User-overridable method to configure the structure of the HardwareStatus message.
   /**
-   * \param[in] hardware_info structure with data from URDF.
-   * \returns CallbackReturn::SUCCESS if required data are provided and can be parsed.
-   * \returns CallbackReturn::ERROR if any error happens or data are missing.
+   * To enable status publishing, override this method to pre-allocate the message structure
+   * and fill in static information like device IDs and interface names. This method is called
+   * once during the non-realtime `init()` phase. If the `hardware_device_states` vector is
+   * left empty, publishing will be disabled.
+   *
+   * \param[out] msg_template A reference to a HardwareStatus message to be configured.
+   * \returns CallbackReturn::SUCCESS if configured successfully, CallbackReturn::ERROR on failure.
    */
-  [[deprecated("Use on_init(const HardwareComponentInterfaceParams & params) instead.")]]
-  virtual CallbackReturn on_init(const HardwareInfo & hardware_info);
+  virtual CallbackReturn init_hardware_status_message(
+    control_msgs::msg::HardwareStatus & msg_template);
+
+  /// User-overridable method to fill the hardware status message with real-time data.
+  /**
+   * This real-time safe method is called by the framework within the `trigger_read()` loop.
+   * Override this method to populate the `value` fields of the pre-allocated message with the
+   * latest hardware states that were updated in your `read()` method.
+   *
+   * \param[in,out] msg The pre-allocated message to be filled with the latest values.
+   * \returns return_type::OK on success, return_type::ERROR on failure.
+   */
+  virtual return_type update_hardware_status_message(control_msgs::msg::HardwareStatus & msg);
 
   /// Initialization of the hardware interface from data parsed from the robot's URDF.
   /**
@@ -163,23 +139,6 @@ public:
    */
   virtual rclcpp::NodeOptions define_custom_node_options() const;
 
-  /// Exports all state interfaces for this hardware interface.
-  /**
-   * Old way of exporting the StateInterfaces. If a empty vector is returned then
-   * the on_export_state_interfaces() method is called. If a vector with StateInterfaces is returned
-   * then the exporting of the StateInterfaces is only done with this function and the ownership is
-   * transferred to the resource manager. The set_command(...), get_command(...), ..., can then not
-   * be used.
-   *
-   * Note the ownership over the state interfaces is transferred to the caller.
-   *
-   * \return vector of state interfaces
-   */
-  [[deprecated(
-    "Replaced by vector<StateInterface::ConstSharedPtr> on_export_state_interfaces() method. "
-    "Exporting is handled by the Framework.")]] virtual std::vector<StateInterface>
-  export_state_interfaces();
-
   /**
    * Override this method to export custom StateInterfaces which are not defined in the URDF file.
    * Those interfaces will be added to the unlisted_state_interfaces_ map.
@@ -197,23 +156,6 @@ public:
    * \return vector of shared pointers to the created and stored StateInterfaces
    */
   virtual std::vector<StateInterface::ConstSharedPtr> on_export_state_interfaces();
-
-  /// Exports all command interfaces for this hardware interface.
-  /**
-   * Old way of exporting the CommandInterfaces. If a empty vector is returned then
-   * the on_export_command_interfaces() method is called. If a vector with CommandInterfaces is
-   * returned then the exporting of the CommandInterfaces is only done with this function and the
-   * ownership is transferred to the resource manager. The set_command(...), get_command(...), ...,
-   * can then not be used.
-   *
-   * Note the ownership over the state interfaces is transferred to the caller.
-   *
-   * \return vector of state interfaces
-   */
-  [[deprecated(
-    "Replaced by vector<CommandInterface::SharedPtr> on_export_command_interfaces() method. "
-    "Exporting is handled by the Framework.")]] virtual std::vector<CommandInterface>
-  export_command_interfaces();
 
   /**
    * Override this method to export custom CommandInterfaces which are not defined in the URDF file.
@@ -274,7 +216,8 @@ public:
    *
    * \param[in] time The time at the start of this control loop iteration
    * \param[in] period The measured time taken by the last control loop iteration
-   * \return return_type::OK if the read was successful, return_type::ERROR otherwise.
+   * \return The cycle status. For an asynchronous component, `execution_time` is only set if a read
+   * completed in the async thread since the last call, and is that read's execution time.
    */
   HardwareComponentCycleStatus trigger_read(
     const rclcpp::Time & time, const rclcpp::Duration & period);
@@ -299,7 +242,8 @@ public:
    *
    * \param[in] time The time at the start of this control loop iteration
    * \param[in] period The measured time taken by the last control loop iteration
-   * \return return_type::OK if the read was successful, return_type::ERROR otherwise.
+   * \return The cycle status. For an asynchronous component, `execution_time` is only set if a
+   * write completed in the async thread since the last call, and is that write's execution time.
    */
   HardwareComponentCycleStatus trigger_write(
     const rclcpp::Time & time, const rclcpp::Duration & period);

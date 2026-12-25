@@ -19,7 +19,11 @@
 #include "test_imu_sensor.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -49,30 +53,40 @@ TEST_F(IMUSensorTest, validate_all)
   std::vector<std::string> interface_names = imu_sensor_->get_state_interface_names();
 
   // assign values to orientation
-  hardware_interface::StateInterface orientation_x{
-    sensor_name_, imu_interface_names_[0], &orientation_values_[0]};
-  hardware_interface::StateInterface orientation_y{
-    sensor_name_, imu_interface_names_[1], &orientation_values_[1]};
-  hardware_interface::StateInterface orientation_z{
-    sensor_name_, imu_interface_names_[2], &orientation_values_[2]};
-  hardware_interface::StateInterface orientation_w{
-    sensor_name_, imu_interface_names_[3], &orientation_values_[3]};
+  auto orientation_x =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[0]);
+  std::ignore = orientation_x->set_value(orientation_values_[0]);
+  auto orientation_y =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[1]);
+  std::ignore = orientation_y->set_value(orientation_values_[1]);
+  auto orientation_z =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[2]);
+  std::ignore = orientation_z->set_value(orientation_values_[2]);
+  auto orientation_w =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[3]);
+  std::ignore = orientation_w->set_value(orientation_values_[3]);
 
   // assign values to angular velocity
-  hardware_interface::StateInterface angular_velocity_x{
-    sensor_name_, imu_interface_names_[4], &angular_velocity_values_[0]};
-  hardware_interface::StateInterface angular_velocity_y{
-    sensor_name_, imu_interface_names_[5], &angular_velocity_values_[1]};
-  hardware_interface::StateInterface angular_velocity_z{
-    sensor_name_, imu_interface_names_[6], &angular_velocity_values_[2]};
+  auto angular_velocity_x =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[4]);
+  std::ignore = angular_velocity_x->set_value(angular_velocity_values_[0]);
+  auto angular_velocity_y =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[5]);
+  std::ignore = angular_velocity_y->set_value(angular_velocity_values_[1]);
+  auto angular_velocity_z =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[6]);
+  std::ignore = angular_velocity_z->set_value(angular_velocity_values_[2]);
 
   // assign values to linear acceleration
-  hardware_interface::StateInterface linear_acceleration_x{
-    sensor_name_, imu_interface_names_[7], &linear_acceleration_values_[0]};
-  hardware_interface::StateInterface linear_acceleration_y{
-    sensor_name_, imu_interface_names_[8], &linear_acceleration_values_[1]};
-  hardware_interface::StateInterface linear_acceleration_z{
-    sensor_name_, imu_interface_names_[9], &linear_acceleration_values_[2]};
+  auto linear_acceleration_x =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[7]);
+  std::ignore = linear_acceleration_x->set_value(linear_acceleration_values_[0]);
+  auto linear_acceleration_y =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[8]);
+  std::ignore = linear_acceleration_y->set_value(linear_acceleration_values_[1]);
+  auto linear_acceleration_z =
+    std::make_shared<hardware_interface::StateInterface>(sensor_name_, imu_interface_names_[9]);
+  std::ignore = linear_acceleration_z->set_value(linear_acceleration_values_[2]);
 
   // create local state interface vector
   std::vector<hardware_interface::LoanedStateInterface> temp_state_interfaces;
@@ -127,4 +141,42 @@ TEST_F(IMUSensorTest, validate_all)
 
   // validate the count of state_interfaces_
   ASSERT_EQ(imu_sensor_->state_interfaces_.size(), 0u);
+}
+
+TEST_F(IMUSensorTest, unavailable_field_starts_as_nan_and_keeps_its_last_value)
+{
+  semantic_components::IMUSensor sensor(sensor_name_);
+  std::vector<hardware_interface::StateInterface::SharedPtr> states;
+  std::vector<hardware_interface::LoanedStateInterface> interfaces;
+  for (const auto & name : imu_interface_names_)
+  {
+    auto state = std::make_shared<hardware_interface::StateInterface>(sensor_name_, name);
+    ASSERT_TRUE(state->set_value(2.0));
+    interfaces.emplace_back(state);
+    states.push_back(state);
+  }
+  ASSERT_TRUE(sensor.assign_loaned_state_interfaces(interfaces));
+
+  sensor_msgs::msg::Imu message;
+  auto read_with_unavailable_field = [&]()
+  {
+    // Release the lock before joining the reader if it unexpectedly blocks.
+    std::future<bool> result;
+    std::scoped_lock lock(states[3]->get_mutex());
+    result =
+      std::async(std::launch::async, [&]() { return sensor.get_values_as_message(message); });
+    return result.wait_for(std::chrono::seconds(5)) == std::future_status::ready && result.get();
+  };
+  ASSERT_TRUE(read_with_unavailable_field());
+  EXPECT_TRUE(std::isnan(message.orientation.w));
+  EXPECT_DOUBLE_EQ(message.orientation.x, 2.0);
+
+  ASSERT_TRUE(sensor.get_values_as_message(message));
+  EXPECT_DOUBLE_EQ(message.orientation.w, 2.0);
+
+  ASSERT_TRUE(states[3]->set_value(3.0));
+  ASSERT_TRUE(read_with_unavailable_field());
+  EXPECT_DOUBLE_EQ(message.orientation.w, 2.0);
+  ASSERT_TRUE(sensor.get_values_as_message(message));
+  EXPECT_DOUBLE_EQ(message.orientation.w, 3.0);
 }

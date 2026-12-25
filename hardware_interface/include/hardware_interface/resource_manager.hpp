@@ -26,11 +26,8 @@
 #include "hardware_interface/actuator_interface.hpp"
 #include "hardware_interface/hardware_component_info.hpp"
 #include "hardware_interface/hardware_info.hpp"
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #include "hardware_interface/loaned_command_interface.hpp"
 #include "hardware_interface/loaned_state_interface.hpp"
-#pragma GCC diagnostic pop
 #include "hardware_interface/sensor.hpp"
 #include "hardware_interface/sensor_interface.hpp"
 #include "hardware_interface/system.hpp"
@@ -143,21 +140,6 @@ public:
    * \param[in] update_rate update rate of  the main control loop, i.e., of the controller manager.
    * \returns false if URDF validation has failed.
    */
-  [[deprecated(
-    "Use load_and_initialize_components(const ResourceManagerParams & params) "
-    "instead")]] virtual bool
-  load_and_initialize_components(const std::string & urdf, const unsigned int update_rate = 100);
-
-  /// Load resources from on a given URDF.
-  /**
-   * The resource manager can be post-initialized with a given URDF.
-   * This is mainly used in conjunction with the default constructor
-   * in which the URDF might not be present at first initialization.
-   *
-   * \param[in] urdf string containing the URDF.
-   * \param[in] update_rate update rate of  the main control loop, i.e., of the controller manager.
-   * \returns false if URDF validation has failed.
-   */
   virtual bool load_and_initialize_components(
     const hardware_interface::ResourceManagerParams & params);
 
@@ -177,6 +159,17 @@ public:
    */
   bool are_components_initialized() const;
 
+  /// Check if the cached lifecycle state of any hardware component is ACTIVE.
+  /**
+   * Real-time safe: does not block, and only reads the cached lifecycle states. A true result is
+   * no proof that any component blocks in read() or write(), e.g., sensors are never written.
+   *
+   * \return true if at least one component is ACTIVE. Also true, conservatively, if the
+   * components are currently locked (e.g., while loading), even if none is ACTIVE.
+   * \return false otherwise, e.g. if no component is loaded or none is ACTIVE.
+   */
+  bool has_active_components() const;
+
   /// Claim a state interface given its key.
   /**
    * The resource is claimed as long as being in scope.
@@ -187,6 +180,20 @@ public:
    * \return state interface
    */
   LoanedStateInterface claim_state_interface(const std::string & key);
+
+  /// Claim a state interface and loan it under another name.
+  /**
+   * Same as claim_state_interface(const std::string &), but the returned loan reports
+   * \p alias_name from get_name(), get_prefix_name() and get_interface_name(). Used for interface
+   * remapping, so a controller sees the name it requested.
+   *
+   * \param[in] key String identifier which state interface to claim
+   * \param[in] alias_name Full name the loan reports
+   * \return state interface
+   * \throws std::runtime_error if \p key is not available
+   */
+  LoanedStateInterface claim_state_interface(
+    const std::string & key, const std::string & alias_name);
 
   /// Returns all registered state interfaces keys.
   /**
@@ -365,6 +372,20 @@ public:
    */
   LoanedCommandInterface claim_command_interface(const std::string & key);
 
+  /// Claim a command interface and loan it under another name.
+  /**
+   * Same as claim_command_interface(const std::string &), but the returned loan reports
+   * \p alias_name from get_name(), get_prefix_name() and get_interface_name(). The claim is
+   * tracked on \p key. Used for interface remapping, so a controller sees the name it requested.
+   *
+   * \param[in] key String identifier which command interface to claim
+   * \param[in] alias_name Full name the loan reports
+   * \return command interface
+   * \throws std::runtime_error if \p key is not available or already claimed
+   */
+  LoanedCommandInterface claim_command_interface(
+    const std::string & key, const std::string & alias_name);
+
   /// Returns all registered command interfaces keys.
   /**
    * The keys are collected from each loaded hardware component.
@@ -422,49 +443,11 @@ public:
    * not be called when a controller is running.
    * \note given that no hardware_info is available, the component has to be configured
    * externally and prior to the call to import.
-   * \param[in] actuator pointer to the actuator interface.
-   * \param[in] hardware_info hardware info
-   */
-  [[deprecated(
-    "Use import_component(std::unique_ptr<ActuatorInterface> actuator, "
-    "const HardwareComponentParams & params) instead")]] void
-  import_component(std::unique_ptr<ActuatorInterface> actuator, const HardwareInfo & hardware_info);
-
-  /// Import a hardware component which is not listed in the URDF
-  /**
-   * Components which are initialized outside a URDF can be added post initialization.
-   * Nevertheless, there should still be `HardwareInfo` available for this component,
-   * either parsed from a URDF string (easiest) or filled manually.
-   *
-   * \note this might invalidate existing state and command interfaces and should thus
-   * not be called when a controller is running.
-   * \note given that no hardware_info is available, the component has to be configured
-   * externally and prior to the call to import.
-   * \param[in] sensor pointer to the sensor interface.
-   * \param[in] hardware_info hardware info
-   */
-  [[deprecated(
-    "Use import_component(std::unique_ptr<SensorInterface> sensor, "
-    "const HardwareComponentParams & params) instead")]] void
-  import_component(std::unique_ptr<SensorInterface> sensor, const HardwareInfo & hardware_info);
-
-  /// Import a hardware component which is not listed in the URDF
-  /**
-   * Components which are initialized outside a URDF can be added post initialization.
-   * Nevertheless, there should still be `HardwareInfo` available for this component,
-   * either parsed from a URDF string (easiest) or filled manually.
-   *
-   * \note this might invalidate existing state and command interfaces and should thus
-   * not be called when a controller is running.
-   * \note given that no hardware_info is available, the component has to be configured
-   * externally and prior to the call to import.
    * \param[in] system pointer to the system interface.
    * \param[in] hardware_info hardware info
    */
-  [[deprecated(
-    "Use import_component(std::unique_ptr<SystemInterface> system, "
-    "const HardwareComponentParams & params) instead")]] void
-  import_component(std::unique_ptr<SystemInterface> system, const HardwareInfo & hardware_info);
+  void import_component(
+    std::unique_ptr<SystemInterface> system, const HardwareComponentParams & params);
 
   /// Import a hardware component which is not listed in the URDF
   /**
@@ -499,23 +482,6 @@ public:
    */
   void import_component(
     std::unique_ptr<SensorInterface> sensor, const HardwareComponentParams & params);
-
-  /// Import a hardware component which is not listed in the URDF
-  /**
-   * Components which are initialized outside a URDF can be added post initialization.
-   * Nevertheless, there should still be `HardwareInfo` available for this component,
-   * either parsed from a URDF string (easiest) or filled manually.
-   *
-   * \note this might invalidate existing state and command interfaces and should thus
-   * not be called when a controller is running.
-   * \note given that no hardware_info is available, the component has to be configured
-   * externally and prior to the call to import.
-   * \param[in] system pointer to the system interface.
-   * \param[in] params Struct of type HardwareComponentParams containing the hardware info
-   * and other parameters for the component.
-   */
-  void import_component(
-    std::unique_ptr<SystemInterface> system, const HardwareComponentParams & params);
 
   /// Return status for all components.
   /**

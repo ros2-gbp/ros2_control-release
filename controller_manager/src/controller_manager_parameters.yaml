@@ -11,7 +11,7 @@ controller_manager:
 
   enforce_command_limits: {
     type: bool,
-    default_value: false,
+    default_value: true,
     read_only: true,
     description: "If true, the controller manager will enforce command limits defined in the robot description. If false, no limits will be enforced. If true, when the command is outside the limits, the command is clamped to be within the limits depending on the type of configured joint limits defined in the robot description. If the command is within the limits, the command is passed through without any changes.",
   }
@@ -44,7 +44,7 @@ controller_manager:
 
     shutdown_on_initial_state_failure: {
       type: bool,
-      default_value: true,
+      default_value: false,
       read_only: true,
       description: "Specifies whether the controller manager should shut down if setting the desired initial state fails during startup.",
     }
@@ -53,7 +53,7 @@ controller_manager:
     switch_controller:
       strictness: {
         type: string,
-        default_value: "best_effort",
+        default_value: "strict",
         description: "The default switch controller strategy. This strategy is used when no strategy is specified in the switch_controller service call.",
         validation: {
           not_empty<>: null,
@@ -82,6 +82,27 @@ controller_manager:
     }
 
   diagnostics:
+    controller_manager:
+      window_duration: {
+        type: double,
+        default_value: -1.0,
+        read_only: true,
+        description: "Duration in seconds of the most recent window over which the controller manager's periodicity diagnostic level is judged. When positive, the diagnostic also reports periodicity.recent.* (average, standard_deviation, min, max, sample_count) over that window and compares those, rather than the statistics accumulated since startup, against the periodicity thresholds. The since-startup statistics are still reported unchanged. A zero or negative value (default) keeps judging the since-startup statistics.",
+      }
+    controllers:
+      window_duration: {
+        type: double,
+        default_value: -1.0,
+        read_only: true,
+        description: "Duration in seconds of the most recent window over which the periodicity and execution time diagnostic levels of each controller are judged. When positive, the diagnostic also reports <controller>.periodicity.recent and <controller>.execution_time.recent over that window and compares those, rather than the statistics accumulated since the controller's activation, against the periodicity and execution time thresholds. The since-activation statistics are still reported unchanged. A zero or negative value (default) keeps judging the since-activation statistics.",
+      }
+    hardware_components:
+      window_duration: {
+        type: double,
+        default_value: -1.0,
+        read_only: true,
+        description: "Duration in seconds of the most recent window over which the read/write periodicity and execution time diagnostic levels of each hardware component are judged. When positive, the diagnostic also reports <component>.<read|write>_cycle.periodicity.recent and <component>.<read|write>_cycle.execution_time.recent over that window and compares those, rather than the statistics accumulated since the component's activation, against the periodicity and execution time thresholds. The since-activation statistics are still reported unchanged. A zero or negative value (default) keeps judging the since-activation statistics.",
+      }
     threshold:
       controller_manager:
         periodicity:

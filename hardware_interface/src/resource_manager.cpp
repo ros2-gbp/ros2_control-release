@@ -32,6 +32,7 @@
 #include <tuple>
 #include <typeinfo>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -100,20 +101,34 @@ std::string interfaces_to_string(
   }
   ss << "]" << std::endl;
   return ss.str();
-};
+}
 
-void get_hardware_related_interfaces(
+void find_common_hardware_interfaces(
   const std::vector<std::string> & hw_command_itfs,
   const std::vector<std::string> & start_stop_interfaces_list,
   std::vector<std::string> & hw_interfaces)
 {
   hw_interfaces.clear();
-  for (const auto & interface : start_stop_interfaces_list)
+
+  // decide which input vector is shorter.
+  const auto & shorter_vec = hw_command_itfs.size() < start_stop_interfaces_list.size()
+                               ? hw_command_itfs
+                               : start_stop_interfaces_list;
+  const auto & longer_vec =
+    &shorter_vec == &hw_command_itfs ? start_stop_interfaces_list : hw_command_itfs;
+
+  // reserve exactly the worst-case result size (all of the smaller one).
+  hw_interfaces.reserve(shorter_vec.size());
+
+  // build a hash set from the smaller vector.
+  std::unordered_set<std::string> lookup(shorter_vec.begin(), shorter_vec.end());
+
+  // iterate through the larger vector; test membership in constant time.
+  for (const auto & name : longer_vec)
   {
-    if (
-      std::find(hw_command_itfs.begin(), hw_command_itfs.end(), interface) != hw_command_itfs.end())
+    if (lookup.find(name) != lookup.end())
     {
-      hw_interfaces.push_back(interface);
+      hw_interfaces.push_back(name);
     }
   }
 }
@@ -169,6 +184,7 @@ public:
     robot_description_ = rm_param.robot_description;
     cm_update_rate_ = rm_param.update_rate;
     handle_exception_ = rm_param.handle_exceptions;
+    statistics_window_duration_ = rm_param.hardware_components_statistics_window_duration;
   }
 
   template <class HardwareT, class HardwareInterfaceT>
@@ -190,6 +206,13 @@ public:
           hardware_info.hardware_plugin_name.c_str());
         HardwareT hardware(std::move(interface));
         container.emplace_back(std::move(hardware));
+        const auto & read_statistics = container.back().get_read_statistics();
+        const auto & write_statistics = container.back().get_write_statistics();
+        for (const auto & statistics : {read_statistics, write_statistics})
+        {
+          statistics.recent_periodicity->set_window_duration(statistics_window_duration_);
+          statistics.recent_execution_time->set_window_duration(statistics_window_duration_);
+        }
         // initialize static data about hardware component to reduce later calls
         HardwareComponentInfo component_info;
         component_info.name = hardware_info.name;
@@ -199,11 +222,17 @@ public:
         component_info.plugin_name = hardware_info.hardware_plugin_name;
         component_info.is_async = hardware_info.is_async;
         component_info.read_statistics = std::make_shared<HardwareComponentStatisticsData>();
+        component_info.read_statistics->recent_periodicity = read_statistics.recent_periodicity;
+        component_info.read_statistics->recent_execution_time =
+          read_statistics.recent_execution_time;
 
         // if the type of the hardware is sensor then don't initialize the write statistics
         if (hardware_info.type != "sensor")
         {
           component_info.write_statistics = std::make_shared<HardwareComponentStatisticsData>();
+          component_info.write_statistics->recent_periodicity = write_statistics.recent_periodicity;
+          component_info.write_statistics->recent_execution_time =
+            write_statistics.recent_execution_time;
         }
 
         hardware_info_map_.insert(std::make_pair(component_info.name, component_info));
@@ -322,11 +351,6 @@ public:
 
     if (result)
     {
-      // TODO(destogl): is it better to check here if previous state was unconfigured instead of
-      // checking if each state already exists? Or we should somehow know that transition has
-      // happened and only then trigger this part of the code?
-      // On the other side this part of the code should never be executed in real-time critical
-      // thread, so it could be also OK as it is...
       for (const auto & interface : hardware_info_map_[hardware.get_name()].state_interfaces)
       {
         // add all state interfaces to available list
@@ -342,8 +366,6 @@ public:
         }
         else
         {
-          // TODO(destogl): do here error management if interfaces are only partially added into
-          // "available" list - this should never be the case!
           RCLCPP_WARN(
             get_logger(),
             "(hardware '%s'): '%s' state interface already in available list."
@@ -355,7 +377,6 @@ public:
       // add command interfaces to available list
       for (const auto & interface : hardware_info_map_[hardware.get_name()].command_interfaces)
       {
-        // TODO(destogl): check if interface should be available on configure
         auto found_it = std::find(
           available_command_interfaces_.begin(), available_command_interfaces_.end(), interface);
 
@@ -368,8 +389,6 @@ public:
         }
         else
         {
-          // TODO(destogl): do here error management if interfaces are only partially added into
-          // "available" list - this should never be the case!
           RCLCPP_WARN(
             get_logger(),
             "(hardware '%s'): '%s' command interface already in available list."
@@ -402,8 +421,6 @@ public:
       }
       else
       {
-        // TODO(destogl): do here error management if interfaces are only partially added into
-        // "available" list - this should never be the case!
         RCLCPP_WARN(
           get_logger(),
           "(hardware '%s'): '%s' command interface not in available list. "
@@ -426,8 +443,6 @@ public:
       }
       else
       {
-        // TODO(destogl): do here error management if interfaces are only partially added into
-        // "available" list - this should never be the case!
         RCLCPP_WARN(
           get_logger(),
           "(hardware '%s'): '%s' state interface not in available list. "
@@ -501,10 +516,6 @@ public:
     if (result)
     {
       remove_all_hardware_interfaces_from_available_list(hardware.get_name());
-      // TODO(destogl): change this - deimport all things if there is there are interfaces there
-      // deimport_non_movement_command_interfaces(hardware);
-      // deimport_state_interfaces(hardware);
-      // use remove_command_interfaces(hardware);
       if (!hardware.get_group_name().empty())
       {
         hw_group_state_[hardware.get_group_name()] = return_type::OK;
@@ -565,11 +576,6 @@ public:
       handle_exception_ ? void() : throw;
     }
 
-    if (result)
-    {
-      // TODO(destogl): make all command interfaces unavailable that should be present only
-      // when active (currently are all available) also at inactive
-    }
     return result;
   }
 
@@ -1378,8 +1384,6 @@ public:
   // Logger and Clock interfaces
   rclcpp::Clock::SharedPtr rm_clock_;
   rclcpp::Logger rm_logger_;
-  rclcpp::Executor::WeakPtr executor_;
-  std::string node_namespace_;
   bool handle_exception_ = true;
 
   std::vector<Actuator> actuators_;
@@ -1433,6 +1437,10 @@ public:
   // Update rate of the controller manager, and the clock interface of its node
   // Used by async components.
   unsigned int cm_update_rate_ = 100;
+
+  // Duration of the recent periodicity and execution time windows of the hardware components,
+  // disabled if not positive
+  double statistics_window_duration_ = -1.0;
 };
 
 ResourceManager::ResourceManager(
@@ -1522,20 +1530,25 @@ bool ResourceManager::shutdown_components()
 
 // CM API: Called in "callback/slow"-thread
 bool ResourceManager::load_and_initialize_components(
-  const std::string & urdf, const unsigned int update_rate)
+  const hardware_interface::ResourceManagerParams & params)
 {
-  components_are_loaded_and_initialized_ = false;
+  resource_storage_->robot_description_ = params.robot_description;
+  resource_storage_->cm_update_rate_ = params.update_rate;
+  params_.robot_description = params.robot_description;
+  params_.update_rate = params.update_rate;
+  params_.handle_exceptions = params.handle_exceptions;
+  resource_storage_->handle_exception_ = params.handle_exceptions;
+  params_.hardware_components_statistics_window_duration =
+    params.hardware_components_statistics_window_duration;
+  resource_storage_->statistics_window_duration_ =
+    params.hardware_components_statistics_window_duration;
 
-  resource_storage_->robot_description_ = urdf;
-  resource_storage_->cm_update_rate_ = update_rate;
-  params_.robot_description = urdf;
-  params_.update_rate = update_rate;
-
-  auto hardware_info = hardware_interface::parse_control_resources_from_urdf(urdf);
-  // Set the update rate for all hardware components
+  auto hardware_info =
+    hardware_interface::parse_control_resources_from_urdf(params.robot_description);
   for (auto & hw : hardware_info)
   {
-    hw.rw_rate = (hw.rw_rate == 0 || hw.rw_rate > update_rate) ? update_rate : hw.rw_rate;
+    hw.rw_rate =
+      (hw.rw_rate == 0 || hw.rw_rate > params.update_rate) ? params.update_rate : hw.rw_rate;
   }
 
   const std::string system_type = "system";
@@ -1547,7 +1560,6 @@ bool ResourceManager::load_and_initialize_components(
   std::lock_guard<std::recursive_mutex> limiters_guard(joint_limiters_lock_);
   for (const auto & individual_hardware_info : hardware_info)
   {
-    // Check for identical names
     if (
       resource_storage_->hardware_info_map_.find(individual_hardware_info.name) !=
       resource_storage_->hardware_info_map_.end())
@@ -1562,10 +1574,10 @@ bool ResourceManager::load_and_initialize_components(
     }
     hardware_interface::HardwareComponentParams interface_params;
     interface_params.hardware_info = individual_hardware_info;
-    interface_params.executor = resource_storage_->executor_;
-    interface_params.clock = resource_storage_->rm_clock_;
-    interface_params.logger = resource_storage_->rm_logger_;
-    interface_params.node_namespace = resource_storage_->node_namespace_;
+    interface_params.executor = params.executor;
+    interface_params.clock = params.clock;
+    interface_params.logger = params.logger;
+    interface_params.node_namespace = params.node_namespace;
 
     if (individual_hardware_info.type == actuator_type)
     {
@@ -1614,22 +1626,6 @@ bool ResourceManager::load_and_initialize_components(
   return components_are_loaded_and_initialized_;
 }
 
-bool ResourceManager::load_and_initialize_components(
-  const hardware_interface::ResourceManagerParams & params)
-{
-  resource_storage_->rm_clock_ = params.clock;
-  resource_storage_->rm_logger_ = params.logger;
-  resource_storage_->robot_description_ = params.robot_description;
-  resource_storage_->cm_update_rate_ = params.update_rate;
-  resource_storage_->executor_ = params.executor;
-  resource_storage_->node_namespace_ = params.node_namespace;
-  params_.handle_exceptions = params.handle_exceptions;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  return load_and_initialize_components(params.robot_description, params.update_rate);
-#pragma GCC diagnostic pop
-}
-
 void ResourceManager::import_joint_limiters(const std::string & urdf)
 {
   std::lock_guard<std::recursive_mutex> guard(joint_limiters_lock_);
@@ -1643,7 +1639,31 @@ bool ResourceManager::are_components_initialized() const
 }
 
 // CM API: Called in "update"-thread
+bool ResourceManager::has_active_components() const
+{
+  std::unique_lock<std::recursive_mutex> guard(resources_lock_, std::try_to_lock);
+  if (!guard.owns_lock())
+  {
+    return true;
+  }
+  const auto is_active = [](const auto & component)
+  { return component.get_lifecycle_id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE; };
+  return std::any_of(
+           resource_storage_->actuators_.begin(), resource_storage_->actuators_.end(), is_active) ||
+         std::any_of(
+           resource_storage_->sensors_.begin(), resource_storage_->sensors_.end(), is_active) ||
+         std::any_of(
+           resource_storage_->systems_.begin(), resource_storage_->systems_.end(), is_active);
+}
+
+// CM API: Called in "update"-thread
 LoanedStateInterface ResourceManager::claim_state_interface(const std::string & key)
+{
+  return claim_state_interface(key, key);
+}
+
+LoanedStateInterface ResourceManager::claim_state_interface(
+  const std::string & key, const std::string & alias_name)
 {
   if (!state_interface_is_available(key))
   {
@@ -1652,7 +1672,7 @@ LoanedStateInterface ResourceManager::claim_state_interface(const std::string & 
   }
 
   std::lock_guard<std::recursive_mutex> guard(resource_interfaces_lock_);
-  return LoanedStateInterface(resource_storage_->state_interface_map_.at(key));
+  return LoanedStateInterface(resource_storage_->state_interface_map_.at(key), alias_name, nullptr);
 }
 
 // CM API: Called in "callback/slow"-thread
@@ -1894,6 +1914,12 @@ bool ResourceManager::command_interface_is_claimed(const std::string & key) cons
 // CM API: Called in "update"-thread
 LoanedCommandInterface ResourceManager::claim_command_interface(const std::string & key)
 {
+  return claim_command_interface(key, key);
+}
+
+LoanedCommandInterface ResourceManager::claim_command_interface(
+  const std::string & key, const std::string & alias_name)
+{
   if (!command_interface_is_available(key))
   {
     throw std::runtime_error(
@@ -1907,11 +1933,13 @@ LoanedCommandInterface ResourceManager::claim_command_interface(const std::strin
       fmt::format(FMT_COMPILE("Command interface with key '{}' is already claimed"), key));
   }
 
-  resource_storage_->claimed_command_interface_map_[key] = true;
   std::lock_guard<std::recursive_mutex> guard(resource_interfaces_lock_);
-  return LoanedCommandInterface(
-    resource_storage_->command_interface_map_.at(key),
+  // mark the claim only once the loan exists, so its deleter releases it if anything throws
+  LoanedCommandInterface loan(
+    resource_storage_->command_interface_map_.at(key), alias_name,
     std::bind(&ResourceManager::release_command_interface, this, key));
+  resource_storage_->claimed_command_interface_map_[key] = true;
+  return loan;
 }
 
 // CM API: Called in "update"-thread
@@ -1960,30 +1988,6 @@ std::string ResourceManager::get_command_interface_data_type(const std::string &
     throw std::runtime_error(
       std::string("Command interface with '") + name + std::string("' does not exist"));
   }
-}
-
-void ResourceManager::import_component(
-  std::unique_ptr<ActuatorInterface> actuator, const HardwareInfo & hardware_info)
-{
-  HardwareComponentParams params;
-  params.hardware_info = hardware_info;
-  import_component(std::move(actuator), params);
-}
-
-void ResourceManager::import_component(
-  std::unique_ptr<SensorInterface> sensor, const HardwareInfo & hardware_info)
-{
-  HardwareComponentParams params;
-  params.hardware_info = hardware_info;
-  import_component(std::move(sensor), params);
-}
-
-void ResourceManager::import_component(
-  std::unique_ptr<SystemInterface> system, const HardwareInfo & hardware_info)
-{
-  HardwareComponentParams params;
-  params.hardware_info = hardware_info;
-  import_component(std::move(system), params);
 }
 
 void ResourceManager::import_component(
@@ -2059,7 +2063,6 @@ bool ResourceManager::prepare_command_mode_switch(
     return true;
   }
 
-  // Check if interface exists
   std::stringstream ss_not_existing;
   ss_not_existing << "Not existing: " << std::endl << "[" << std::endl;
   auto check_exist = [&](const std::vector<std::string> & list_to_check)
@@ -2085,7 +2088,6 @@ bool ResourceManager::prepare_command_mode_switch(
     return false;
   }
 
-  // Check if interfaces are available
   std::stringstream ss_not_available;
   ss_not_available << "Not available: " << std::endl << "[" << std::endl;
   auto check_available = [&](const std::vector<std::string> & list_to_check)
@@ -2123,8 +2125,8 @@ bool ResourceManager::prepare_command_mode_switch(
     for (auto & component : components)
     {
       const auto & hw_command_itfs = hardware_info_map.at(component.get_name()).command_interfaces;
-      get_hardware_related_interfaces(hw_command_itfs, start_interfaces, start_interfaces_buffer);
-      get_hardware_related_interfaces(hw_command_itfs, stop_interfaces, stop_interfaces_buffer);
+      find_common_hardware_interfaces(hw_command_itfs, start_interfaces, start_interfaces_buffer);
+      find_common_hardware_interfaces(hw_command_itfs, stop_interfaces, stop_interfaces_buffer);
       if (start_interfaces_buffer.empty() && stop_interfaces_buffer.empty())
       {
         RCLCPP_DEBUG(
@@ -2228,8 +2230,8 @@ bool ResourceManager::perform_command_mode_switch(
     for (auto & component : components)
     {
       const auto & hw_command_itfs = hardware_info_map.at(component.get_name()).command_interfaces;
-      get_hardware_related_interfaces(hw_command_itfs, start_interfaces, start_interfaces_buffer);
-      get_hardware_related_interfaces(hw_command_itfs, stop_interfaces, stop_interfaces_buffer);
+      find_common_hardware_interfaces(hw_command_itfs, start_interfaces, start_interfaces_buffer);
+      find_common_hardware_interfaces(hw_command_itfs, stop_interfaces, stop_interfaces_buffer);
       if (start_interfaces_buffer.empty() && stop_interfaces_buffer.empty())
       {
         RCLCPP_DEBUG(

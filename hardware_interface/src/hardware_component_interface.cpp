@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "hardware_interface/lexical_casts.hpp"
+#include "hardware_interface/types/statistics_types.hpp"
 #include "rclcpp/node_options.hpp"
 #include "rclcpp/qos.hpp"
 
@@ -92,11 +93,18 @@ public:
   std::unordered_map<std::string, CommandInterface::SharedPtr> hardware_commands_;
   std::atomic<uint8_t> lifecycle_id_cache_ = lifecycle_msgs::msg::State::PRIMARY_STATE_UNKNOWN;
   std::atomic<return_type> read_return_info_ = return_type::OK;
-  std::atomic<std::chrono::nanoseconds> read_execution_time_ = std::chrono::nanoseconds::zero();
   std::atomic<return_type> write_return_info_ = return_type::OK;
-  std::atomic<std::chrono::nanoseconds> write_execution_time_ = std::chrono::nanoseconds::zero();
   CycleTracker read_cycle_;
   CycleTracker write_cycle_;
+  // Reads and writes completed by the async thread, so that trigger_read() and trigger_write()
+  // report the execution time of each one once, rather than the last one on every call
+  ros2_control::CompletedExecutionRecord read_execution_record_;
+  ros2_control::CompletedExecutionRecord write_execution_record_;
+
+  std::shared_ptr<rclcpp::Publisher<control_msgs::msg::HardwareStatus>> hardware_status_publisher_;
+  realtime_tools::RealtimeThreadSafeBox<std::optional<control_msgs::msg::HardwareStatus>>
+    hardware_status_box_;
+  rclcpp::TimerBase::SharedPtr hardware_status_timer_;
 };
 
 HardwareComponentInterface::HardwareComponentInterface()
@@ -147,9 +155,8 @@ CallbackReturn HardwareComponentInterface::init(
         const auto ret_read = read(time, period);
         const auto read_end_time = std::chrono::steady_clock::now();
         impl_->read_return_info_.store(ret_read, std::memory_order_release);
-        impl_->read_execution_time_.store(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(read_end_time - read_start_time),
-          std::memory_order_release);
+        impl_->read_execution_record_.publish(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(read_end_time - read_start_time));
         if (ret_read != return_type::OK)
         {
           return ret_read;
@@ -163,9 +170,9 @@ CallbackReturn HardwareComponentInterface::init(
           const auto ret_write = write(time, period);
           const auto write_end_time = std::chrono::steady_clock::now();
           impl_->write_return_info_.store(ret_write, std::memory_order_release);
-          impl_->write_execution_time_.store(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(write_end_time - write_start_time),
-            std::memory_order_release);
+          impl_->write_execution_record_.publish(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+              write_end_time - write_start_time));
           return ret_write;
         }
         return return_type::OK;
@@ -195,16 +202,114 @@ CallbackReturn HardwareComponentInterface::init(
       params.hardware_info.name.c_str());
   }
 
+  double publish_rate = 0.0;
+  auto it = info_.hardware_parameters.find("status_publish_rate");
+  if (it != info_.hardware_parameters.end())
+  {
+    try
+    {
+      publish_rate = hardware_interface::stod(it->second);
+    }
+    catch (const std::invalid_argument &)
+    {
+      RCLCPP_WARN(
+        get_logger(), "Invalid 'status_publish_rate' parameter. Using default %.1f Hz.",
+        publish_rate);
+    }
+  }
+
+  if (publish_rate > 0.0)
+  {
+    control_msgs::msg::HardwareStatus status_msg_template;
+    if (init_hardware_status_message(status_msg_template) != CallbackReturn::SUCCESS)
+    {
+      RCLCPP_ERROR(get_logger(), "User-defined 'init_hardware_status_message' failed.");
+      return CallbackReturn::ERROR;
+    }
+
+    if (!status_msg_template.hardware_device_states.empty())
+    {
+      if (!impl_->hardware_component_node_)
+      {
+        RCLCPP_WARN(
+          get_logger(),
+          "Hardware status message was configured, but no node is available for the publisher. "
+          "Publisher will not be created.");
+      }
+      else
+      {
+        try
+        {
+          impl_->hardware_status_publisher_ =
+            impl_->hardware_component_node_->create_publisher<control_msgs::msg::HardwareStatus>(
+              "~/hardware_status", rclcpp::SystemDefaultsQoS());
+
+          impl_->hardware_status_timer_ = impl_->hardware_component_node_->create_wall_timer(
+            std::chrono::duration<double>(1.0 / publish_rate),
+            [this]()
+            {
+              std::optional<control_msgs::msg::HardwareStatus> msg_to_publish_opt;
+              impl_->hardware_status_box_.get(msg_to_publish_opt);
+
+              if (msg_to_publish_opt.has_value() && impl_->hardware_status_publisher_)
+              {
+                control_msgs::msg::HardwareStatus & msg = msg_to_publish_opt.value();
+                if (update_hardware_status_message(msg) != return_type::OK)
+                {
+                  RCLCPP_WARN_THROTTLE(
+                    get_logger(), *impl_->clock_, 1000,
+                    "User's update_hardware_status_message() failed for '%s'.", info_.name.c_str());
+                  return;
+                }
+                msg.header.stamp = this->get_clock()->now();
+                impl_->hardware_status_publisher_->publish(msg);
+              }
+            });
+          impl_->hardware_status_box_.set(std::make_optional(status_msg_template));
+        }
+        catch (const std::exception & e)
+        {
+          RCLCPP_ERROR(
+            get_logger(), "Exception during publisher/timer setup for hardware status: %s",
+            e.what());
+          return CallbackReturn::ERROR;
+        }
+      }
+    }
+    else
+    {
+      RCLCPP_WARN(
+        get_logger(),
+        "`status_publish_rate` was set to a non-zero value, but no hardware status message was "
+        "configured. Publisher will not be created. Are you sure "
+        "init_hardware_status_message() is set up properly?");
+    }
+  }
+
   hardware_interface::HardwareComponentInterfaceParams interface_params;
   interface_params.hardware_info = info_;
   interface_params.executor = params.executor;
   return on_init(interface_params);
 }
 
-CallbackReturn HardwareComponentInterface::on_init(
-  const hardware_interface::HardwareInfo & hardware_info)
+CallbackReturn HardwareComponentInterface::init_hardware_status_message(
+  control_msgs::msg::HardwareStatus & /*msg_template*/)
 {
-  info_ = hardware_info;
+  // Default implementation does nothing, disabling the feature.
+  return CallbackReturn::SUCCESS;
+}
+
+return_type HardwareComponentInterface::update_hardware_status_message(
+  control_msgs::msg::HardwareStatus & /*msg*/)
+{
+  // Default implementation does nothing.
+  return return_type::OK;
+}
+
+CallbackReturn HardwareComponentInterface::on_init(
+  const hardware_interface::HardwareComponentInterfaceParams & params)
+{
+  info_ = params.hardware_info;
   if (info_.type == "actuator")
   {
     parse_state_interface_descriptions(info_.joints, joint_state_interfaces_);
@@ -226,16 +331,6 @@ CallbackReturn HardwareComponentInterface::on_init(
   return CallbackReturn::SUCCESS;
 }
 
-CallbackReturn HardwareComponentInterface::on_init(
-  const hardware_interface::HardwareComponentInterfaceParams & params)
-{
-  // This is done for backward compatibility with the old on_init method.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  return on_init(params.hardware_info);
-#pragma GCC diagnostic pop
-}
-
 rclcpp::NodeOptions HardwareComponentInterface::define_custom_node_options() const
 {
   rclcpp::NodeOptions node_options;
@@ -244,14 +339,6 @@ rclcpp::NodeOptions HardwareComponentInterface::define_custom_node_options() con
   node_options.enable_logger_service(true);
 #endif
   return node_options;
-}
-
-std::vector<StateInterface> HardwareComponentInterface::export_state_interfaces()
-{
-  // return empty vector by default. For backward compatibility we try calling
-  // export_state_interfaces() and only when empty vector is returned call
-  // on_export_state_interfaces()
-  return {};
 }
 
 std::vector<hardware_interface::InterfaceDescription>
@@ -306,14 +393,6 @@ std::vector<StateInterface::ConstSharedPtr> HardwareComponentInterface::on_expor
     state_interfaces.push_back(std::const_pointer_cast<const StateInterface>(state_interface));
   }
   return state_interfaces;
-}
-
-std::vector<CommandInterface> HardwareComponentInterface::export_command_interfaces()
-{
-  // return empty vector by default. For backward compatibility we try calling
-  // export_command_interfaces() and only when empty vector is returned call
-  // on_export_command_interfaces()
-  return {};
 }
 
 std::vector<hardware_interface::InterfaceDescription>
@@ -386,11 +465,6 @@ HardwareComponentCycleStatus HardwareComponentInterface::trigger_read(
   if (info_.is_async)
   {
     status.result = impl_->read_return_info_.load(std::memory_order_acquire);
-    const auto read_exec_time = impl_->read_execution_time_.load(std::memory_order_acquire);
-    if (read_exec_time.count() > 0)
-    {
-      status.execution_time = read_exec_time;
-    }
     status.cycle_period = impl_->read_cycle_.consume();
     const auto result = async_handler_->trigger_async_callback(time, period);
     status.successful = result.first;
@@ -403,6 +477,13 @@ HardwareComponentCycleStatus HardwareComponentInterface::trigger_read(
         info_.name.c_str());
       status.result = return_type::OK;
       return status;
+    }
+    // A detached or self-paced handler reports success on every call: only report the execution
+    // time of a read completed since the last report, so a stalled async thread doesn't keep
+    // feeding the statistics with its last one
+    if (const auto completed_read = impl_->read_execution_record_.consume_new())
+    {
+      status.execution_time = completed_read->duration;
     }
   }
   else
@@ -426,10 +507,11 @@ HardwareComponentCycleStatus HardwareComponentInterface::trigger_write(
   if (info_.is_async)
   {
     status.successful = true;
-    const auto write_exec_time = impl_->write_execution_time_.load(std::memory_order_acquire);
-    if (write_exec_time.count() > 0)
+    // The write runs in the async read cycle: only report the execution time of a write completed
+    // since the last call, so a stalled async thread doesn't keep feeding the statistics with it
+    if (const auto completed_write = impl_->write_execution_record_.consume_new())
     {
-      status.execution_time = write_exec_time;
+      status.execution_time = completed_write->duration;
     }
     status.cycle_period = impl_->write_cycle_.consume();
     status.result = impl_->write_return_info_.load(std::memory_order_acquire);
@@ -544,9 +626,9 @@ void HardwareComponentInterface::stop_async_handler()
 void HardwareComponentInterface::prepare_for_activation()
 {
   impl_->read_return_info_.store(return_type::OK, std::memory_order_release);
-  impl_->read_execution_time_.store(std::chrono::nanoseconds::zero(), std::memory_order_release);
+  impl_->read_execution_record_.discard();
   impl_->write_return_info_.store(return_type::OK, std::memory_order_release);
-  impl_->write_execution_time_.store(std::chrono::nanoseconds::zero(), std::memory_order_release);
+  impl_->write_execution_record_.discard();
 }
 
 void HardwareComponentInterface::enable_introspection(bool enable)

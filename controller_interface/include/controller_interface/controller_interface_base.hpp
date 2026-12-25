@@ -177,8 +177,9 @@ public:
    */
   virtual void release_interfaces();
 
-  /// deprecated: Use the init(const controller_interface::ControllerInterfaceParams & params)
-  /// method instead. This method will be removed in future ROS 2 releases.
+  [[deprecated(
+    "Use the init(const controller_interface::ControllerInterfaceParams & params) method instead. "
+    "This method will be removed in the future ROS 2 releases.")]]
   return_type init(
     const std::string & controller_name, const std::string & urdf, unsigned int cm_update_rate,
     const std::string & node_namespace, const rclcpp::NodeOptions & node_options);
@@ -246,6 +247,23 @@ public:
 
   unsigned int get_update_rate() const;
 
+  /**
+   * @brief Command interface remapping parsed from the `remap.command_interfaces` parameter.
+   *
+   * Each parameter entry has the form `"<requested>:=<target>"`. The controller manager claims
+   * `<target>` instead of `<requested>`, and the loan still reports `<requested>`, so the
+   * controller is unaware of the remapping. Parsed on configure.
+   *
+   * @returns map from requested interface name to the interface name that is claimed.
+   */
+  const std::unordered_map<std::string, std::string> & get_command_interfaces_remap() const;
+
+  /**
+   * @brief State interface remapping parsed from the `remap.state_interfaces` parameter.
+   * @see get_command_interfaces_remap()
+   */
+  const std::unordered_map<std::string, std::string> & get_state_interfaces_remap() const;
+
   bool is_async() const;
 
   const std::string & get_robot_description() const;
@@ -291,8 +309,14 @@ public:
    * Wrapper function for templated node's declare_parameter() which checks if
    * parameter is already declared.
    * For use in all components that inherit from ControllerInterfaceBase
+   *
+   * \deprecated Declare the parameters with generate_parameter_library, or call
+   * get_node()->declare_parameter() directly.
    */
   template <typename ParameterT>
+  [[deprecated(
+    "Declare parameters with generate_parameter_library or get_node()->declare_parameter() "
+    "instead. This method will be removed in the future ROS 2 releases.")]]
   auto auto_declare(const std::string & name, const ParameterT & default_value)
   {
     if (!get_node()->has_parameter(name))

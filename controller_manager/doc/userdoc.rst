@@ -60,10 +60,34 @@ Controller Parameters
 
 The following parameters are declared by ``controller_interface`` on the node of every controller,
 independent of whether it runs synchronously or :ref:`asynchronously <running_controllers_asynchronously>`.
-``update_rate`` and ``is_async`` are read during the configure transition; ``type`` is declared read-only for documentation and validation of the parameter file only.
+``update_rate``, ``is_async`` and ``remap.*`` are read during the configure transition; ``type`` is declared read-only for documentation and validation of the parameter file only.
 
 .. generate_parameter_library_details::
   ../../controller_interface/src/controller_interface_parameters.yaml
+
+
+Remapping Controller Interfaces
+-------------------------------
+A controller can claim a different interface than the one it requests, without any change in the controller.
+For example, a controller that commands ``joint1/effort`` can drive hardware that exports ``joint1/torque``.
+Set the ``remap.command_interfaces`` and ``remap.state_interfaces`` :ref:`controller parameters <doc/ros2_control/controller_manager/doc/userdoc:controller parameters>` in the controller's namespace; they are read when the controller is configured.
+
+.. code-block:: yaml
+
+  effort_controller:
+    ros__parameters:
+      joints: ["joint1"]
+      remap:
+        command_interfaces: ["joint1/effort:=joint1/torque"]
+        state_interfaces: ["joint1/effort:=joint1/torque"]
+
+The loaned interfaces report the requested name from ``get_name()``, ``get_prefix_name()`` and ``get_interface_name()``,
+so the controller sees ``joint1/effort``. ``get_handle_name()`` returns the claimed name, here ``joint1/torque``.
+Resource conflicts and ``list_controllers`` use the claimed name.
+
+Remapping is only supported for the ``INDIVIDUAL`` and ``INDIVIDUAL_BEST_EFFORT`` interface configuration types; for ``INDIVIDUAL_BEST_EFFORT`` the availability of the target is checked.
+Configuring the controller fails if an entry is malformed (the target must be ``<prefix>/<interface>``), an interface is remapped twice, a remapped name is not requested by the controller, two requested names resolve to the same interface, or the controller uses the ``ALL`` or ``REGEX`` configuration type. Swapping two requested interfaces is allowed.
+The data type of the target is not checked; make sure it is the one the controller expects.
 
 
 Determinism
@@ -176,6 +200,9 @@ hardware_synchronization.expect_blocking_read_write (optional; bool; default: fa
   If true, the controller manager will not sleep actively. Use this, when there is a hardware
   interface running that will block during its read or write operation until receiving new data
   from the hardware.
+  If a cycle didn't block while no hardware component is ``active`` (e.g., all failed to
+  configure, or are ``inactive`` and block only in ``write``, which isn't called then), the loop
+  falls back to sleeping periodically at ``update_rate`` without warning.
 
 hardware_synchronization.minimum_cycle_time (optional; double; default: 0.0001)
   The minimum sleep time in seconds for the control node's real-time loop. This is used to
@@ -274,13 +301,7 @@ There are two scripts to interact with controller manager from launch files:
 .. code-block:: console
 
     $ ros2 run controller_manager spawner -h
-    usage: spawner [-h] [-c CONTROLLER_MANAGER] [-p PARAM_FILE] [-n NAMESPACE] [--load-only] [--inactive] [-u]
-                  [--unload-on-configure-failure | --no-unload-on-configure-failure]
-                  [--controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT] [--switch-timeout SWITCH_TIMEOUT]
-                  [--service-call-timeout SERVICE_CALL_TIMEOUT] [--activate-as-group]
-                  [--switch-asap | --no-switch-asap] [--controller-ros-args CONTROLLER_ROS_ARGS]
-                  [--controller [CONTROLLER ...]]
-                  controller_names [controller_names ...]
+    usage: spawner [-h] [-c CONTROLLER_MANAGER] [-p PARAM_FILE] [--load-only] [--inactive] [--reconfigure] [-u] [--unload-on-configure-failure | --no-unload-on-configure-failure] [--controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT] [--switch-timeout SWITCH_TIMEOUT] [--service-call-timeout SERVICE_CALL_TIMEOUT] [--activate-as-group] [--switch-asap | --no-switch-asap] [--controller-ros-args CONTROLLER_ROS_ARGS] controller_names [controller_names ...]
 
     positional arguments:
       controller_names      List of controllers
@@ -290,33 +311,24 @@ There are two scripts to interact with controller manager from launch files:
       -c CONTROLLER_MANAGER, --controller-manager CONTROLLER_MANAGER
                             Name of the controller manager ROS node
       -p PARAM_FILE, --param-file PARAM_FILE
-                            Controller param file to be loaded into controller node before configure. Pass
-                            multiple times to load different files for different controllers or to override the
-                            parameters of the same controller.
-      -n NAMESPACE, --namespace NAMESPACE
-                            DEPRECATED Namespace for the controller_manager and the controller(s)
+                            Controller param file to be loaded into controller node before configure. Pass multiple times to load different files for different controllers or to override the parameters of the same controller.
       --load-only           Only load the controller and leave unconfigured.
       --inactive            Load and configure the controller, however do not activate them
-      -u, --unload-on-kill  Wait until this application is interrupted (SIGINT or SIGTERM) and deactivate/unload
-                            controllers
+      --reconfigure         Cleanup and configure the controller again
+      -u, --unload-on-kill  Wait until this application is interrupted (SIGINT or SIGTERM) and deactivate/unload controllers
       --unload-on-configure-failure, --no-unload-on-configure-failure
-                            Unload the controller if it fails to configure, so it can be spawned again with fixed
-                            parameters
+                            Unload the controller if it fails to configure, so it can be spawned again with fixed parameters
       --controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT
                             Time to wait for the controller manager service to be available
       --switch-timeout SWITCH_TIMEOUT
-                            Time to wait for a successful state switch of controllers. Useful when switching
-                            cannot be performed immediately, e.g., paused simulations at startup
+                            Time to wait for a successful state switch of controllers. Useful when switching cannot be performed immediately, e.g., paused simulations at startup
       --service-call-timeout SERVICE_CALL_TIMEOUT
                             Time to wait for the service response from the controller manager
-      --activate-as-group   Activates all the parsed controllers list together instead of one by one. Useful for
-                            activating all chainable controllers altogether
+      --activate-as-group   Activates all the parsed controllers list together instead of one by one. Useful for activating all chainable controllers altogether
       --switch-asap, --no-switch-asap
-                            Option to switch the controllers in the realtime loop at the earliest possible time or
-                            in the non-realtime loop.
+                            Option to switch the controllers in the realtime loop at the earliest possible time or in the non-realtime loop.
       --controller-ros-args CONTROLLER_ROS_ARGS
-                            The --ros-args to be passed to the controller node, e.g., for remapping topics. Pass
-                            multiple times for every argument.
+                            The --ros-args to be passed to the controller node, e.g., for remapping topics. Pass multiple times for every argument.
 
     When launching ``spawner`` with ROS parameter files that use substitutions (for example, launch ``allow_substs=True``),
     the resolved ``--params-file`` path(s) used by the spawner node are automatically forwarded to each controller along
@@ -325,9 +337,9 @@ There are two scripts to interact with controller manager from launch files:
     With ``--unload-on-kill``, the first SIGINT or SIGTERM starts the deactivate/unload sequence and any further
     SIGINT/SIGTERM is ignored until it finishes, so pressing Ctrl-C repeatedly cannot leave controllers loaded.
 
-    By default, a controller that fails to configure stays loaded in the ``unconfigured`` state; spawning it again
-    then does not reload the parameter files. With ``--unload-on-configure-failure``, the spawner unloads it before
-    exiting with an error, so it can be spawned again after the parameters are fixed.
+    By default, the spawner unloads a controller that fails to configure before exiting with an error, so it can be
+    spawned again after the parameters are fixed. With ``--no-unload-on-configure-failure``, the controller stays loaded
+    in the ``unconfigured`` state; spawning it again then does not reload the parameter files.
 
 .. note::
   If a single parameter file is used for multiple controllers, the spawner will automatically forward the resolved path(s) to each controller. The following methods are recommended:
@@ -402,7 +414,7 @@ The ``spawner`` now supports per controller arguments, while parsing the argumen
       -h, --help            Show help
 
     Controller Options:
-    usage: spawner [-p PARAM_FILE] [--load-only] [--inactive] [--controller-ros-args CONTROLLER_ROS_ARGS] controller_name
+    usage: spawner [-p PARAM_FILE] [--load-only] [--inactive] [--reconfigure] [--controller-ros-args CONTROLLER_ROS_ARGS] controller_name
 
     positional arguments:
       controller_name       Name of the controller
@@ -412,6 +424,7 @@ The ``spawner`` now supports per controller arguments, while parsing the argumen
                             Parameter files to load for the controller
       --load-only           Load the controller but do not configure/activate it
       --inactive            Configure the controller but do not switch it
+      --reconfigure         Cleanup and configure the controller again
       --controller-ros-args CONTROLLER_ROS_ARGS
                             ROS arguments to pass to the controller
 

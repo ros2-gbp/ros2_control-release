@@ -144,11 +144,6 @@ TEST_F(ResourceManagerTest, initialization_with_urdf)
 TEST_F(ResourceManagerTest, post_initialization_with_urdf)
 {
   TestableResourceManager rm(node_);
-// TODO(saikishor) : remove after the cleanup of deprecated API
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  ASSERT_NO_THROW(rm.load_and_initialize_components(ros2_control_test_assets::minimal_robot_urdf));
-#pragma GCC diagnostic pop
   hardware_interface::ResourceManagerParams rm_params;
   rm_params.robot_description = ros2_control_test_assets::minimal_robot_urdf;
   rm_params.update_rate = 100;
@@ -159,11 +154,10 @@ void test_load_and_initialized_components_failure(const std::string & urdf)
 {
   rclcpp::Node node = rclcpp::Node("TestableResourceManager");
   TestableResourceManager rm(node);
-// TODO(saikishor) : remove after the cleanup of deprecated API
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  ASSERT_FALSE(rm.load_and_initialize_components(urdf));
-#pragma GCC diagnostic pop
+  hardware_interface::ResourceManagerParams rm_params;
+  rm_params.robot_description = urdf;
+  rm_params.update_rate = 100;
+  ASSERT_NO_THROW(rm.load_and_initialize_components(rm_params));
 
   ASSERT_FALSE(rm.are_components_initialized());
 
@@ -334,18 +328,6 @@ TEST_F(ResourceManagerTest, load_and_initialize_components_called_if_async_urdf_
   ASSERT_TRUE(rm.are_components_initialized());
 }
 
-TEST_F(ResourceManagerTest, can_load_and_initialize_components_later)
-{
-  TestableResourceManager rm(node_);
-  ASSERT_FALSE(rm.are_components_initialized());
-// TODO(saikishor) : remove after the cleanup of deprecated API
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  rm.load_and_initialize_components(ros2_control_test_assets::minimal_robot_urdf);
-#pragma GCC diagnostic pop
-  ASSERT_TRUE(rm.are_components_initialized());
-}
-
 TEST_F(ResourceManagerTest, resource_claiming)
 {
   TestableResourceManager rm(node_, ros2_control_test_assets::minimal_robot_urdf);
@@ -424,23 +406,47 @@ TEST_F(ResourceManagerTest, resource_claiming)
   }
 }
 
+TEST_F(ResourceManagerTest, resource_claiming_with_alias)
+{
+  TestableResourceManager rm(node_, ros2_control_test_assets::minimal_robot_urdf);
+  activate_components(rm);
+
+  const std::string key = "joint1/position";
+  {
+    auto loan = rm.claim_command_interface(key, "joint1/effort");
+    EXPECT_EQ(loan.get_name(), "joint1/effort");
+    EXPECT_EQ(loan.get_interface_name(), "effort");
+    EXPECT_EQ(loan.get_handle_name(), key);
+    // the claim is tracked on the real interface, not on the alias
+    EXPECT_TRUE(rm.command_interface_is_claimed(key));
+    EXPECT_ANY_THROW(rm.claim_command_interface(key));
+  }
+  EXPECT_FALSE(rm.command_interface_is_claimed(key));
+
+  auto state_loan = rm.claim_state_interface(key, "joint1/effort");
+  EXPECT_EQ(state_loan.get_name(), "joint1/effort");
+  EXPECT_EQ(state_loan.get_handle_name(), key);
+}
+
 class ExternalComponent : public hardware_interface::ActuatorInterface
 {
-  std::vector<hardware_interface::StateInterface> export_state_interfaces() override
+  std::vector<hardware_interface::StateInterface::ConstSharedPtr> on_export_state_interfaces()
+    override
   {
-    std::vector<hardware_interface::StateInterface> state_interfaces;
-    state_interfaces.emplace_back(
-      hardware_interface::StateInterface("external_joint", "external_state_interface", nullptr));
-
+    std::vector<hardware_interface::StateInterface::ConstSharedPtr> state_interfaces;
+    state_interface_ = std::make_shared<hardware_interface::StateInterface>(
+      "external_joint", "external_state_interface");
+    state_interfaces.emplace_back(state_interface_);
     return state_interfaces;
   }
 
-  std::vector<hardware_interface::CommandInterface> export_command_interfaces() override
+  std::vector<hardware_interface::CommandInterface::SharedPtr> on_export_command_interfaces()
+    override
   {
-    std::vector<hardware_interface::CommandInterface> command_interfaces;
-    command_interfaces.emplace_back(
-      hardware_interface::CommandInterface(
-        "external_joint", "external_command_interface", nullptr));
+    std::vector<hardware_interface::CommandInterface::SharedPtr> command_interfaces;
+    command_interface_ = std::make_shared<hardware_interface::CommandInterface>(
+      "external_joint", "external_command_interface");
+    command_interfaces.emplace_back(command_interface_);
 
     return command_interfaces;
   }
@@ -456,6 +462,9 @@ class ExternalComponent : public hardware_interface::ActuatorInterface
   {
     return hardware_interface::return_type::OK;
   }
+
+  hardware_interface::StateInterface::SharedPtr state_interface_;
+  hardware_interface::CommandInterface::SharedPtr command_interface_;
 };
 
 TEST_F(ResourceManagerTest, post_initialization_add_components)
@@ -949,6 +958,37 @@ TEST_F(ResourceManagerTest, lifecycle_individual_resources)
   }
 }
 
+TEST_F(ResourceManagerTest, has_active_components)
+{
+  TestableResourceManager empty_rm(node_);
+  EXPECT_FALSE(empty_rm.has_active_components());
+
+  TestableResourceManager rm(node_, ros2_control_test_assets::minimal_robot_urdf);
+  // all components start UNCONFIGURED
+  EXPECT_FALSE(rm.has_active_components());
+
+  using lifecycle_msgs::msg::State;
+  namespace names = hardware_interface::lifecycle_state_names;
+  ASSERT_THAT(
+    set_components_state(
+      rm, {TEST_SENSOR_HARDWARE_NAME}, State::PRIMARY_STATE_INACTIVE, names::INACTIVE),
+    ::testing::Each(hardware_interface::return_type::OK));
+  // write() is not called while INACTIVE, so an INACTIVE component does not count
+  EXPECT_FALSE(rm.has_active_components());
+
+  ASSERT_THAT(
+    set_components_state(
+      rm, {TEST_SENSOR_HARDWARE_NAME}, State::PRIMARY_STATE_ACTIVE, names::ACTIVE),
+    ::testing::Each(hardware_interface::return_type::OK));
+  EXPECT_TRUE(rm.has_active_components());
+
+  ASSERT_THAT(
+    set_components_state(
+      rm, {TEST_SENSOR_HARDWARE_NAME}, State::PRIMARY_STATE_INACTIVE, names::INACTIVE),
+    ::testing::Each(hardware_interface::return_type::OK));
+  EXPECT_FALSE(rm.has_active_components());
+}
+
 TEST_F(ResourceManagerTest, resource_availability_and_claiming_in_lifecycle)
 {
   using std::placeholders::_1;
@@ -1310,13 +1350,14 @@ TEST_F(ResourceManagerTest, managing_controllers_reference_interfaces)
     CONTROLLER_NAME + "/" + REFERENCE_INTERFACE_NAMES[2]};
 
   std::vector<hardware_interface::CommandInterface::SharedPtr> reference_interfaces;
-  std::vector<double> reference_interface_values = {1.0, 2.0, 3.0};
+  const std::vector<double> reference_interface_values = {1.0, 2.0, 3.0};
 
   for (size_t i = 0; i < REFERENCE_INTERFACE_NAMES.size(); ++i)
   {
-    reference_interfaces.push_back(
-      std::make_shared<hardware_interface::CommandInterface>(
-        CONTROLLER_NAME, REFERENCE_INTERFACE_NAMES[i], &(reference_interface_values[i])));
+    auto itf = std::make_shared<hardware_interface::CommandInterface>(
+      CONTROLLER_NAME, REFERENCE_INTERFACE_NAMES[i]);
+    std::ignore = itf->set_value(reference_interface_values[i]);
+    reference_interfaces.push_back(itf);
   }
 
   rm.import_controller_reference_interfaces(CONTROLLER_NAME, reference_interfaces);
@@ -1369,9 +1410,9 @@ TEST_F(ResourceManagerTest, managing_controllers_reference_interfaces)
     EXPECT_EQ(claimed_itf1.get_optional().value(), 11.1);
     EXPECT_EQ(claimed_itf3.get_optional().value(), 33.3);
 
-    EXPECT_EQ(reference_interface_values[0], 11.1);
-    EXPECT_EQ(reference_interface_values[1], 2.0);
-    EXPECT_EQ(reference_interface_values[2], 33.3);
+    EXPECT_EQ(reference_interfaces[0]->get_optional().value(), 11.1);
+    EXPECT_EQ(reference_interfaces[1]->get_optional().value(), 2.0);
+    EXPECT_EQ(reference_interfaces[2]->get_optional().value(), 33.3);
   }
 
   // interfaces should be released now, but still managed by resource manager
@@ -1396,9 +1437,9 @@ TEST_F(ResourceManagerTest, managing_controllers_reference_interfaces)
     rm.make_controller_reference_interfaces_unavailable("unknown_controller"), std::out_of_range);
 
   // Last written values should stay
-  EXPECT_EQ(reference_interface_values[0], 11.1);
-  EXPECT_EQ(reference_interface_values[1], 2.0);
-  EXPECT_EQ(reference_interface_values[2], 33.3);
+  EXPECT_EQ(reference_interfaces[0]->get_optional().value(), 11.1);
+  EXPECT_EQ(reference_interfaces[1]->get_optional().value(), 2.0);
+  EXPECT_EQ(reference_interfaces[2]->get_optional().value(), 33.3);
 
   // DUPLICATE PREVENTION TEST
 
@@ -1460,13 +1501,14 @@ TEST_F(ResourceManagerTest, managing_controllers_state_interfaces)
     CONTROLLER_NAME + "/" + STATE_INTERFACE_NAMES[2]};
 
   std::vector<hardware_interface::StateInterface::ConstSharedPtr> state_interfaces;
-  std::vector<double> state_interface_values = {1.0, 2.0, 3.0};
+  const std::vector<double> state_interface_values = {1.0, 2.0, 3.0};
 
   for (size_t i = 0; i < STATE_INTERFACE_NAMES.size(); ++i)
   {
-    state_interfaces.push_back(
-      std::make_shared<hardware_interface::StateInterface>(
-        CONTROLLER_NAME, STATE_INTERFACE_NAMES[i], &state_interface_values[i]));
+    auto itf = std::make_shared<hardware_interface::StateInterface>(
+      CONTROLLER_NAME, STATE_INTERFACE_NAMES[i]);
+    std::ignore = itf->set_value(state_interface_values[i]);
+    state_interfaces.push_back(itf);
   }
 
   rm.import_controller_exported_state_interfaces(CONTROLLER_NAME, state_interfaces);

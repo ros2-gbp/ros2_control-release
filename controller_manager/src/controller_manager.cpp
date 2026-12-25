@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -41,7 +42,6 @@
 #include "hardware_interface/helpers.hpp"
 #include "hardware_interface/introspection.hpp"
 #include "hardware_interface/types/lifecycle_state_names.hpp"
-#include "libstatistics_collector/moving_average_statistics/types.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 #include "rcl/arguments.h"
 #include "rcl_interfaces/msg/parameter_descriptor.hpp"
@@ -195,15 +195,40 @@ void controller_chain_spec_cleanup(
   ctrl_chain_spec.erase(controller);
 }
 
+/// Name claimed for @p name: its remap target if the controller remaps it, else @p name itself.
+const std::string & remapped_name(
+  const std::unordered_map<std::string, std::string> & remap, const std::string & name)
+{
+  const auto it = remap.find(name);
+  return it == remap.end() ? name : it->second;
+}
+
+/// Name the controller requested for the claimed @p handle_name; inverse of remapped_name().
+/// Unique because configure_controller() rejects duplicate claimed names.
+const std::string & requested_name(
+  const std::unordered_map<std::string, std::string> & remap, const std::string & handle_name)
+{
+  for (const auto & [requested, target] : remap)
+  {
+    if (target == handle_name)
+    {
+      return requested;
+    }
+  }
+  return handle_name;
+}
+
 /**
  * Get command interface names based on the controller's command interface configuration.
- * returns a vector of command interface names.
+ * returns a vector of command interface names, with the controller's remapping applied.
  */
 std::vector<std::string> get_command_interfaces_names(
   controller_interface::ControllerInterfaceBaseSharedPtr controller,
   const std::unique_ptr<hardware_interface::ResourceManager> & resource_manager)
 {
   auto command_interface_config = controller->command_interface_configuration();
+  // ALL and REGEX select existing names, so configure_controller() rejects a remap for them
+  const auto & remap = controller->get_command_interfaces_remap();
   std::vector<std::string> command_interface_names = {};
   if (command_interface_config.type == controller_interface::interface_configuration_type::ALL)
   {
@@ -212,7 +237,11 @@ std::vector<std::string> get_command_interfaces_names(
   else if (
     command_interface_config.type == controller_interface::interface_configuration_type::INDIVIDUAL)
   {
-    return command_interface_config.names;
+    command_interface_names.reserve(command_interface_config.names.size());
+    for (const auto & name : command_interface_config.names)
+    {
+      command_interface_names.push_back(remapped_name(remap, name));
+    }
   }
   else if (
     command_interface_config.type ==
@@ -221,11 +250,11 @@ std::vector<std::string> get_command_interfaces_names(
     auto available_interfaces = resource_manager->available_command_interfaces();
     for (const auto & name : command_interface_config.names)
     {
-      // Check if the requested interface exists in the available interfaces
-      auto it = std::find(available_interfaces.begin(), available_interfaces.end(), name);
+      const auto & target = remapped_name(remap, name);
+      auto it = std::find(available_interfaces.begin(), available_interfaces.end(), target);
       if (it != available_interfaces.end())
       {
-        command_interface_names.push_back(name);
+        command_interface_names.push_back(target);
       }
     }
   }
@@ -251,13 +280,15 @@ std::vector<std::string> get_command_interfaces_names(
 
 /**
  * Get state interface names based on the controller's state interface configuration.
- * returns a vector of state interface names.
+ * returns a vector of state interface names, with the controller's remapping applied.
  */
 std::vector<std::string> get_state_interfaces_names(
   controller_interface::ControllerInterfaceBaseSharedPtr controller,
   const std::unique_ptr<hardware_interface::ResourceManager> & resource_manager)
 {
   auto state_interface_config = controller->state_interface_configuration();
+  // ALL and REGEX select existing names, so configure_controller() rejects a remap for them
+  const auto & remap = controller->get_state_interfaces_remap();
   std::vector<std::string> state_interface_names = {};
   if (state_interface_config.type == controller_interface::interface_configuration_type::ALL)
   {
@@ -266,7 +297,11 @@ std::vector<std::string> get_state_interfaces_names(
   else if (
     state_interface_config.type == controller_interface::interface_configuration_type::INDIVIDUAL)
   {
-    return state_interface_config.names;
+    state_interface_names.reserve(state_interface_config.names.size());
+    for (const auto & name : state_interface_config.names)
+    {
+      state_interface_names.push_back(remapped_name(remap, name));
+    }
   }
   else if (
     state_interface_config.type ==
@@ -275,11 +310,11 @@ std::vector<std::string> get_state_interfaces_names(
     auto available_interfaces = resource_manager->available_state_interfaces();
     for (const auto & name : state_interface_config.names)
     {
-      // Check if the requested interface exists in the available interfaces
-      auto it = std::find(available_interfaces.begin(), available_interfaces.end(), name);
+      const auto & target = remapped_name(remap, name);
+      auto it = std::find(available_interfaces.begin(), available_interfaces.end(), target);
       if (it != available_interfaces.end())
       {
-        state_interface_names.push_back(name);
+        state_interface_names.push_back(target);
       }
     }
   }
@@ -524,8 +559,7 @@ void build_controller_full_chain_map_cache(
 }
 
 void register_controller_manager_statistics(
-  const std::string & name,
-  const libstatistics_collector::moving_average_statistics::StatisticData * variable)
+  const std::string & name, const ros2_control::StatisticData * variable)
 {
   REGISTER_ENTITY(hardware_interface::CM_STATISTICS_KEY, name, variable);
 }
@@ -538,6 +572,41 @@ void unregister_controller_manager_statistics(const std::string & name)
   UNREGISTER_ENTITY(hardware_interface::CM_STATISTICS_KEY, name + "/standard_deviation");
   UNREGISTER_ENTITY(hardware_interface::CM_STATISTICS_KEY, name + "/sample_count");
   UNREGISTER_ENTITY(hardware_interface::CM_STATISTICS_KEY, name + "/current_value");
+}
+
+using StatisticData = ros2_control::StatisticData;
+
+std::string make_stats_string(
+  const StatisticData & statistics_data, const std::string & measurement_unit)
+{
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(2);
+  oss << "Avg: " << statistics_data.average << " [" << statistics_data.min << " - "
+      << statistics_data.max << "] " << measurement_unit
+      << ", StdDev: " << statistics_data.standard_deviation;
+  return oss.str();
+}
+
+/**
+ * Report the statistics over the recent window under @p key, in @p measurement_unit, if the window
+ * is enabled, and return the statistics the diagnostic level is judged on: the recent ones when the
+ * window has samples, so that an old outlier (e.g. a slow cycle at bring-up) doesn't hold the level
+ * in WARN/ERROR, otherwise @p since_start.
+ */
+StatisticData report_and_select_recent(
+  diagnostic_updater::DiagnosticStatusWrapper & stat, const std::string & key,
+  const StatisticData & since_start, const ros2_control::TimeWindowStatistics * recent,
+  const std::string & measurement_unit)
+{
+  if (!recent || !recent->is_enabled())
+  {
+    return since_start;
+  }
+  const auto recent_stats = recent->get_statistics();
+  stat.add(
+    key, make_stats_string(recent_stats, measurement_unit) +
+           fmt::format(" over the last {} s", recent->get_window_duration()));
+  return recent_stats.sample_count > 0 ? recent_stats : since_start;
 }
 }  // namespace
 
@@ -576,7 +645,6 @@ ControllerManager::ControllerManager(
   chainable_loader_(
     std::make_shared<pluginlib::ClassLoader<controller_interface::ChainableControllerInterface>>(
       kControllerInterfaceNamespace, kChainableControllerInterfaceClassName)),
-  cm_node_options_(options),
   robot_description_(urdf),
   activate_all_hw_components_(activate_all_hw_components)
 {
@@ -603,8 +671,7 @@ ControllerManager::ControllerManager(
       kControllerInterfaceNamespace, kControllerInterfaceClassName)),
   chainable_loader_(
     std::make_shared<pluginlib::ClassLoader<controller_interface::ChainableControllerInterface>>(
-      kControllerInterfaceNamespace, kChainableControllerInterfaceClassName)),
-  cm_node_options_(options)
+      kControllerInterfaceNamespace, kChainableControllerInterfaceClassName))
 {
   if (resource_manager_ == nullptr)
   {
@@ -653,7 +720,8 @@ bool ControllerManager::shutdown_controllers()
 {
   RCLCPP_INFO(get_logger(), "Shutting down all controllers in the controller manager.");
   // Shutdown all controllers
-  std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+  std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+    rt_controllers_wrapper_.controllers_lock_);
   std::vector<ControllerSpec> controllers_list = rt_controllers_wrapper_.get_updated_list(guard);
   bool ctrls_shutdown_status = true;
   for (auto & controller : controllers_list)
@@ -695,6 +763,27 @@ void ControllerManager::init_controller_manager()
 
   // Setup diagnostics
   periodicity_stats_.reset();
+  recent_periodicity_stats_.set_window_duration(
+    params_->diagnostics.controller_manager.window_duration);
+  // A resource manager passed in already initialized loaded its components with its own window
+  // duration, as init_resource_manager() didn't run
+  if (is_resource_manager_initialized())
+  {
+    const double hw_window_duration = params_->diagnostics.hardware_components.window_duration;
+    for (const auto & [name, component_info] : resource_manager_->get_components_status())
+    {
+      for (const auto & statistics :
+           {component_info.read_statistics, component_info.write_statistics})
+      {
+        // Sensors have no write statistics
+        if (statistics && statistics->recent_periodicity && statistics->recent_execution_time)
+        {
+          statistics->recent_periodicity->set_window_duration(hw_window_duration);
+          statistics->recent_execution_time->set_window_duration(hw_window_duration);
+        }
+      }
+    }
+  }
   diagnostics_updater_.setHardwareID("ros2_control");
   diagnostics_updater_.add(
     "Controllers Activity", this, &ControllerManager::controller_activity_diagnostic_callback);
@@ -713,7 +802,6 @@ void ControllerManager::init_controller_manager()
     this, hardware_interface::CM_STATISTICS_TOPIC, hardware_interface::CM_STATISTICS_KEY);
   START_ROS2_CONTROL_INTROSPECTION_PUBLISHER_THREAD(hardware_interface::CM_STATISTICS_KEY);
 
-  // Add on_shutdown callback to stop the controller manager
   rclcpp::Context::SharedPtr context = this->get_node_base_interface()->get_context();
   preshutdown_cb_handle_ =
     std::make_unique<rclcpp::PreShutdownCallbackHandle>(context->add_pre_shutdown_callback(
@@ -741,7 +829,6 @@ void ControllerManager::init_controller_manager()
 
 void ControllerManager::initialize_parameters()
 {
-  // Initialize parameters
   try
   {
     use_sim_time_ = this->get_parameter("use_sim_time").as_bool();
@@ -850,6 +937,8 @@ void ControllerManager::init_resource_manager(const std::string & robot_descript
   params.return_failed_hardware_names_on_return_deactivate_write_cycle_ =
     params_->defaults.deactivate_controllers_on_hardware_self_deactivate;
   params.handle_exceptions = params_->handle_exceptions;
+  params.hardware_components_statistics_window_duration =
+    params_->diagnostics.hardware_components.window_duration;
   if (resource_manager_ == nullptr)
   {
     resource_manager_ = std::make_unique<hardware_interface::ResourceManager>(params, false);
@@ -911,7 +1000,7 @@ void ControllerManager::init_resource_manager(const std::string & robot_descript
 
 void ControllerManager::set_initial_hardware_components_state()
 {
-  // Get all components and if they are not defined in parameters activate them automatically
+  // Components not listed in parameters are activated
   auto components_to_activate = resource_manager_->get_components_status();
 
   using lifecycle_msgs::msg::State;
@@ -1033,7 +1122,6 @@ void ControllerManager::set_initial_hardware_components_state()
       get_logger(), "Processing hardware component group '%s' with %zu components.",
       group_name.c_str(), group_components.size());
 
-    // First, configure all components in the group (transition to inactive state)
     std::vector<std::string> successfully_configured;
     bool configuration_failed = false;
     for (const auto & component_name : group_components)
@@ -1068,7 +1156,6 @@ void ControllerManager::set_initial_hardware_components_state()
       continue;  // Skip to next group
     }
 
-    // Then, activate all successfully configured components in the group
     std::vector<std::string> successfully_activated;
     bool activation_failed = false;
     for (const auto & component_name : successfully_configured)
@@ -1339,7 +1426,6 @@ controller_interface::ControllerInterfaceBaseSharedPtr ControllerManager::load_c
   // We have to fetch the parameters_file at the time of loading the controller, because this way we
   // can load them at the creation of the LifeCycleNode and this helps in using the features such as
   // read_only params, dynamic maps lists etc
-  // Now check if the parameters_file parameter exist
   const std::string param_name = fmt::format(FMT_COMPILE("{}.params_file"), controller_name);
   controller_spec.info.parameters_files.clear();
 
@@ -1412,7 +1498,6 @@ controller_interface::ControllerInterfaceBaseSharedPtr ControllerManager::load_c
   // So when we're told to load a controller by name, we need to declare the parameter if
   // we haven't done so, and then read it.
 
-  // Check if parameter has been declared
   if (!has_parameter(param_name))
   {
     declare_parameter(param_name, rclcpp::ParameterType::PARAMETER_STRING);
@@ -1433,7 +1518,8 @@ controller_interface::return_type ControllerManager::unload_controller(
   const std::string & controller_name)
 {
   RCLCPP_INFO(get_logger(), "Unloading controller: '%s'", controller_name.c_str());
-  std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+  std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+    rt_controllers_wrapper_.controllers_lock_);
   std::vector<ControllerSpec> & to = rt_controllers_wrapper_.get_unused_list(guard);
   const std::vector<ControllerSpec> & from = rt_controllers_wrapper_.get_updated_list(guard);
 
@@ -1605,7 +1691,8 @@ void ControllerManager::shutdown_controller(
 
 std::vector<ControllerSpec> ControllerManager::get_loaded_controllers() const
 {
-  std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+  std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+    rt_controllers_wrapper_.controllers_lock_);
   return rt_controllers_wrapper_.get_updated_list(guard);
 }
 
@@ -1630,27 +1717,15 @@ controller_interface::return_type ControllerManager::configure_controller(
   }
   auto controller = found_it->c;
 
-  const auto & state = controller->get_lifecycle_state();
-  if (
-    state.id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE ||
-    state.id() == lifecycle_msgs::msg::State::PRIMARY_STATE_FINALIZED)
+  if (!is_controller_unconfigured(*controller))
   {
     RCLCPP_ERROR(
       get_logger(), "Controller '%s' can not be configured from '%s' state.",
-      controller_name.c_str(), state.label().c_str());
+      controller_name.c_str(), controller->get_lifecycle_state().label().c_str());
     return controller_interface::return_type::ERROR;
   }
 
-  if (state.id() == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE)
-  {
-    RCLCPP_DEBUG(
-      get_logger(), "Controller '%s' is cleaned-up before configuring", controller_name.c_str());
-    if (cleanup_controller(*found_it) != controller_interface::return_type::OK)
-    {
-      return controller_interface::return_type::ERROR;
-    }
-  }
-  // For cases, when the controller ends up in the unconfigured state from any other state
+  // Remove any stale exported interfaces from a prior configure cycle before re-configuring.
   cleanup_controller_exported_interfaces(*found_it);
 
   try
@@ -1678,6 +1753,68 @@ controller_interface::return_type ControllerManager::configure_controller(
       get_logger(), "Caught unknown exception while configuring controller '%s'",
       controller_name.c_str());
     params_->handle_exceptions ? void() : throw;
+    return controller_interface::return_type::ERROR;
+  }
+
+  // A remap renames explicitly requested names; ALL and REGEX only select existing interfaces.
+  // Every remapped name must be requested, else the loan of a directly requested target would be
+  // reported under the remapped name.
+  const auto is_remap_valid = [&](
+                                const controller_interface::InterfaceConfiguration & cfg,
+                                const std::unordered_map<std::string, std::string> & remap,
+                                const char * kind)
+  {
+    if (remap.empty())
+    {
+      return true;
+    }
+    if (
+      cfg.type == controller_interface::interface_configuration_type::ALL ||
+      cfg.type == controller_interface::interface_configuration_type::REGEX)
+    {
+      RCLCPP_ERROR(
+        get_logger(),
+        "Controller '%s' remaps %s interfaces, but remapping is only supported for the "
+        "INDIVIDUAL and INDIVIDUAL_BEST_EFFORT interface configuration types.",
+        controller_name.c_str(), kind);
+      return false;
+    }
+    for (const auto & [requested, target] : remap)
+    {
+      if (!ros2_control::has_item(cfg.names, requested))
+      {
+        RCLCPP_ERROR(
+          get_logger(), "Controller '%s' remaps %s interface '%s', which it does not request.",
+          controller_name.c_str(), kind, requested.c_str());
+        return false;
+      }
+    }
+    // checked on all names, as unavailable INDIVIDUAL_BEST_EFFORT names skip the later check
+    std::vector<std::string> claimed_names;
+    claimed_names.reserve(cfg.names.size());
+    for (const auto & name : cfg.names)
+    {
+      const auto & target = remapped_name(remap, name);
+      if (!ros2_control::add_item(claimed_names, target))
+      {
+        RCLCPP_ERROR(
+          get_logger(),
+          "Controller '%s' would claim %s interface '%s' more than once due to remapping.",
+          controller_name.c_str(), kind, target.c_str());
+        return false;
+      }
+    }
+    return true;
+  };
+  if (
+    !is_remap_valid(
+      controller->command_interface_configuration(), controller->get_command_interfaces_remap(),
+      "command") ||
+    !is_remap_valid(
+      controller->state_interface_configuration(), controller->get_state_interfaces_remap(),
+      "state"))
+  {
+    cleanup_controller(*found_it);
     return controller_interface::return_type::ERROR;
   }
 
@@ -1750,7 +1887,6 @@ controller_interface::return_type ControllerManager::configure_controller(
   const auto cmd_itfs = get_command_interfaces_names(controller, resource_manager_);
   const auto state_itfs = get_state_interfaces_names(controller, resource_manager_);
 
-  // Check if the cmd_itfs and the state_itfs are unique
   if (!ros2_control::is_unique(cmd_itfs))
   {
     std::string cmd_itfs_str = std::accumulate(
@@ -1784,9 +1920,8 @@ controller_interface::return_type ControllerManager::configure_controller(
   std::unordered_map<std::string, std::vector<std::string>> controller_full_chain_info_cache;
   build_controller_full_chain_map_cache(controller_chain_spec_, controller_full_chain_info_cache);
 
-  // Now let's reorder the controllers
-  // lock controllers
-  std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+  std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+    rt_controllers_wrapper_.controllers_lock_);
   std::vector<ControllerSpec> & to = rt_controllers_wrapper_.get_unused_list(guard);
   const std::vector<ControllerSpec> & from = rt_controllers_wrapper_.get_updated_list(guard);
 
@@ -1820,7 +1955,6 @@ controller_interface::return_type ControllerManager::configure_controller(
     }
   }
 
-  // Update the controllers chain groups in the ControllerSpec
   for (const auto & [ctrl_name, full_chain_info] : controller_full_chain_info_cache)
   {
     RCLCPP_DEBUG(
@@ -1981,7 +2115,8 @@ controller_interface::return_type ControllerManager::switch_controller_cb(
       const std::string & action, std::string & msg) -> controller_interface::return_type
   {
     // lock controllers
-    std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+    std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+      rt_controllers_wrapper_.controllers_lock_);
     auto result = controller_interface::return_type::OK;
 
     // list all controllers to (de)activate
@@ -2050,7 +2185,8 @@ controller_interface::return_type ControllerManager::switch_controller_cb(
   message.clear();
 
   // lock controllers
-  std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+  std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+    rt_controllers_wrapper_.controllers_lock_);
 
   const std::vector<ControllerSpec> & controllers = rt_controllers_wrapper_.get_updated_list(guard);
 
@@ -2124,9 +2260,6 @@ controller_interface::return_type ControllerManager::switch_controller_cb(
         (*ctrl_it).c_str());
       if (strictness == controller_manager_msgs::srv::SwitchController::Request::BEST_EFFORT)
       {
-        // TODO(destogl): automatic manipulation of the chain:
-        // || strictness ==
-        //  controller_manager_msgs::srv::SwitchController::Request::MANIPULATE_CONTROLLERS_CHAIN);
         // remove controller that can not be activated from the activation request and step-back
         // iterator to correctly step to the next element in the list in the loop
         switch_params_.activate_request.erase(ctrl_it);
@@ -2193,7 +2326,6 @@ controller_interface::return_type ControllerManager::switch_controller_cb(
     }
   }
 
-  // Check after the check if the activate and deactivate list is empty or not
   if (switch_params_.activate_request.empty() && switch_params_.deactivate_request.empty())
   {
     message = "After checking the controllers, no controllers need to be activated or deactivated.";
@@ -2316,10 +2448,6 @@ controller_interface::return_type ControllerManager::switch_controller_cb(
     }
 
     // cache mapping between hardware and controllers for stopping when read/write error happens
-    // TODO(destogl): This caching approach is suboptimal because the cache can fast become
-    // outdated. Keeping it up to date is not easy because of stopping controllers from multiple
-    // threads maybe we should not at all cache this but always search for the related controllers
-    // to a hardware when error in hardware happens
     if (in_activate_list)
     {
       std::vector<std::string> interface_names =
@@ -2465,7 +2593,8 @@ controller_interface::ControllerInterfaceBaseSharedPtr ControllerManager::add_co
   const ControllerSpec & controller)
 {
   // lock controllers
-  std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+  std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+    rt_controllers_wrapper_.controllers_lock_);
 
   std::vector<ControllerSpec> & to = rt_controllers_wrapper_.get_unused_list(guard);
   const std::vector<ControllerSpec> & from = rt_controllers_wrapper_.get_updated_list(guard);
@@ -2534,6 +2663,10 @@ controller_interface::ControllerInterfaceBaseSharedPtr ControllerManager::add_co
   controller_chained_reference_interfaces_cache_[controller.info.name] = {};
 
   executor_->add_node(controller.c->get_node()->get_node_base_interface());
+  controller.recent_periodicity_statistics->set_window_duration(
+    params_->diagnostics.controllers.window_duration);
+  controller.recent_execution_time_statistics->set_window_duration(
+    params_->diagnostics.controllers.window_duration);
   to.emplace_back(controller);
   const std::string controller_exec_time_prefix = controller.info.name + ".stats/execution_time";
   const std::string controller_periodicity_prefix = controller.info.name + ".stats/periodicity";
@@ -2729,7 +2862,9 @@ void ControllerManager::activate_controllers(
       }
       try
       {
-        command_loans.emplace_back(resource_manager_->claim_command_interface(command_interface));
+        command_loans.emplace_back(resource_manager_->claim_command_interface(
+          command_interface,
+          requested_name(controller->get_command_interfaces_remap(), command_interface)));
       }
       catch (const std::exception & e)
       {
@@ -2758,7 +2893,9 @@ void ControllerManager::activate_controllers(
     {
       try
       {
-        state_loans.emplace_back(resource_manager_->claim_state_interface(state_interface));
+        state_loans.emplace_back(resource_manager_->claim_state_interface(
+          state_interface,
+          requested_name(controller->get_state_interfaces_remap(), state_interface)));
       }
       catch (const std::exception & e)
       {
@@ -2784,7 +2921,9 @@ void ControllerManager::activate_controllers(
     try
     {
       found_it->periodicity_statistics->reset();
+      found_it->recent_periodicity_statistics->reset();
       found_it->execution_time_statistics->reset();
+      found_it->recent_execution_time_statistics->reset();
       new_state = controller->get_node()->activate();
     }
     catch (const std::exception & e)
@@ -2851,8 +2990,7 @@ void ControllerManager::activate_controllers(
         "failed.");
     }
   }
-  // Now prepare and perform the stop interface switching as this is needed for exclusive
-  // interfaces
+  // Stop interface switching, needed for exclusive interfaces
   else if (
     !failed_controllers_command_interfaces.empty() &&
     (!resource_manager_->prepare_command_mode_switch({}, failed_controllers_command_interfaces) ||
@@ -2875,7 +3013,8 @@ void ControllerManager::list_controllers_srv_cb(
   RCLCPP_DEBUG(get_logger(), "list controller service locked");
 
   // lock controllers
-  std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+  std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+    rt_controllers_wrapper_.controllers_lock_);
   const std::vector<ControllerSpec> & controllers = rt_controllers_wrapper_.get_updated_list(guard);
   // create helper containers to create chained controller connections
   std::unordered_map<std::string, std::vector<std::string>> controller_chain_interface_map;
@@ -2900,7 +3039,6 @@ void ControllerManager::list_controllers_srv_cb(
     controller_state.is_chainable = controllers[i].c->is_chainable();
     controller_state.is_chained = controllers[i].c->is_in_chained_mode();
 
-    // Get information about interfaces if controller are in 'inactive' or 'active' state
     if (is_controller_active(controllers[i].c) || is_controller_inactive(controllers[i].c))
     {
       controller_state.required_command_interfaces =
@@ -3043,7 +3181,8 @@ void ControllerManager::reload_controller_libraries_service_cb(
   loaded_controllers = get_controller_names();
   {
     // lock controllers
-    std::lock_guard<std::recursive_mutex> ctrl_guard(rt_controllers_wrapper_.controllers_lock_);
+    std::lock_guard<RTControllerListWrapper::controllers_lock_type> ctrl_guard(
+      rt_controllers_wrapper_.controllers_lock_);
     for (const auto & controller : rt_controllers_wrapper_.get_updated_list(ctrl_guard))
     {
       if (is_controller_active(*controller.c))
@@ -3198,20 +3337,6 @@ void ControllerManager::list_hardware_components_srv_cb(
       hwi.data_type = resource_manager_->get_command_interface_data_type(interface);
       hwi.is_available = available_command_interfaces.count(interface) > 0;
       hwi.is_claimed = resource_manager_->command_interface_is_claimed(interface);
-      // TODO(destogl): Add here mapping to controller that has claimed or
-      // can be claiming this interface
-      // Those should be two variables
-      // if (hwi.is_claimed)
-      // {
-      //   for (const auto & controller : controllers_that_use_interface(interface))
-      //   {
-      //     if (is_controller_active(controller))
-      //     {
-      //       hwi.is_claimed_by = controller;
-      //     }
-      //   }
-      // }
-      // hwi.is_used_by = controllers_that_use_interface(interface);
       component.command_interfaces.push_back(hwi);
     }
 
@@ -3309,7 +3434,8 @@ std::vector<std::string> ControllerManager::get_controller_names()
   std::vector<std::string> names;
 
   // lock controllers
-  std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+  std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+    rt_controllers_wrapper_.controllers_lock_);
   for (const auto & controller : rt_controllers_wrapper_.get_updated_list(guard))
   {
     names.push_back(controller.info.name);
@@ -3319,7 +3445,9 @@ std::vector<std::string> ControllerManager::get_controller_names()
 
 void ControllerManager::read(const rclcpp::Time & time, const rclcpp::Duration & period)
 {
-  periodicity_stats_.add_measurement(1.0 / period.seconds());
+  const double periodicity = 1.0 / period.seconds();
+  periodicity_stats_.add_measurement(periodicity);
+  recent_periodicity_stats_.add_measurement(periodicity, time.seconds());
   const auto start_time = std::chrono::steady_clock::now();
   auto [result, failed_hardware_names] = resource_manager_->read(time, period);
 
@@ -3347,7 +3475,6 @@ void ControllerManager::read(const rclcpp::Time & time, const rclcpp::Duration &
     perform_hardware_command_mode_change(
       rt_controller_list, {}, rt_buffer_.deactivate_controllers_list, "read");
     deactivate_controllers(rt_controller_list, rt_buffer_.deactivate_controllers_list);
-    // TODO(destogl): do auto-start of broadcasters
   }
   execution_time_.read_time =
     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start_time)
@@ -3430,7 +3557,6 @@ controller_interface::return_type ControllerManager::update(
   ++update_loop_counter_;
   update_loop_counter_ %= update_rate_;
 
-  // Check for valid time
   if (!get_clock()->started())
   {
     if (time == rclcpp::Time(0, 0, this->get_trigger_clock()->get_clock_type()))
@@ -3525,13 +3651,18 @@ controller_interface::return_type ControllerManager::update(
           }
           if (trigger_status && trigger_result.execution_time.has_value())
           {
-            loaded_controller.execution_time_statistics->add_measurement(
-              static_cast<double>(trigger_result.execution_time.value().count()) / 1.e3);
+            const double execution_time =
+              static_cast<double>(trigger_result.execution_time.value().count()) / 1.e3;
+            loaded_controller.execution_time_statistics->add_measurement(execution_time);
+            loaded_controller.recent_execution_time_statistics->add_measurement(
+              execution_time, current_time.seconds());
           }
           if (!first_update_cycle && trigger_status && trigger_result.period.has_value())
           {
-            loaded_controller.periodicity_statistics->add_measurement(
-              1.0 / trigger_result.period.value().seconds());
+            const double periodicity = 1.0 / trigger_result.period.value().seconds();
+            loaded_controller.periodicity_statistics->add_measurement(periodicity);
+            loaded_controller.recent_periodicity_statistics->add_measurement(
+              periodicity, current_time.seconds());
           }
         }
         catch (const std::exception & e)
@@ -3679,7 +3810,6 @@ void ControllerManager::write(const rclcpp::Time & time, const rclcpp::Duration 
     perform_hardware_command_mode_change(
       rt_controller_list, {}, rt_buffer_.deactivate_controllers_list, "write");
     deactivate_controllers(rt_controller_list, rt_buffer_.deactivate_controllers_list);
-    // TODO(destogl): do auto-start of broadcasters
   }
   else if (result == hardware_interface::return_type::DEACTIVATE)
   {
@@ -3772,23 +3902,21 @@ ControllerManager::RTControllerListWrapper::update_and_get_used_by_rt_list()
 }
 
 std::vector<ControllerSpec> & ControllerManager::RTControllerListWrapper::get_unused_list(
-  const std::lock_guard<std::recursive_mutex> &)
+  const std::lock_guard<controllers_lock_type> &)
 {
   if (!controllers_lock_.try_lock())
   {
     throw std::runtime_error("controllers_lock_ not owned by thread");
   }
   controllers_lock_.unlock();
-  // Get the index to the outdated controller list
   int free_controllers_list = get_other_list(updated_controllers_index_);
 
-  // Wait until the outdated controller list is not being used by the realtime thread
   wait_until_rt_not_using(free_controllers_list);
   return controllers_lists_[free_controllers_list];
 }
 
 const std::vector<ControllerSpec> & ControllerManager::RTControllerListWrapper::get_updated_list(
-  const std::lock_guard<std::recursive_mutex> &) const
+  const std::lock_guard<controllers_lock_type> &) const
 {
   if (!controllers_lock_.try_lock())
   {
@@ -3799,7 +3927,7 @@ const std::vector<ControllerSpec> & ControllerManager::RTControllerListWrapper::
 }
 
 void ControllerManager::RTControllerListWrapper::switch_updated_list(
-  const std::lock_guard<std::recursive_mutex> &)
+  const std::lock_guard<controllers_lock_type> &)
 {
   if (!controllers_lock_.try_lock())
   {
@@ -3818,7 +3946,7 @@ void ControllerManager::RTControllerListWrapper::switch_updated_list(
 void ControllerManager::RTControllerListWrapper::set_on_switch_callback(
   std::function<void()> callback)
 {
-  std::lock_guard<std::recursive_mutex> guard(controllers_lock_);
+  std::lock_guard<controllers_lock_type> guard(controllers_lock_);
   on_switch_callback_ = callback;
 }
 
@@ -3962,7 +4090,6 @@ controller_interface::return_type ControllerManager::check_following_controllers
       get_logger(), "Checking interface '%s' of controller '%s'.", ctrl_itf_name.c_str(),
       controller_it->info.name.c_str());
     ControllersListIterator following_ctrl_it;
-    // Check if interface if reference interface and following controller exist.
     if (!is_interface_a_chained_interface(ctrl_itf_name, controllers, following_ctrl_it))
     {
       continue;
@@ -4042,14 +4169,6 @@ controller_interface::return_type ControllerManager::check_following_controllers
       return controller_interface::return_type::ERROR;
     }
 
-    // TODO(destogl): this should be discussed how to it the best - just a placeholder for now
-    // else if (strictness ==
-    //  controller_manager_msgs::srv::SwitchController::Request::MANIPULATE_CONTROLLERS_CHAIN)
-    // {
-    // // insert to the begin of activate request list to be activated before preceding controller
-    //   switch_params_.activate_request.insert(switch_params_.activate_request.begin(),
-    //   following_ctrl_name);
-    // }
     if (!following_ctrl_it->c->is_in_chained_mode())
     {
       auto found_it = std::find(
@@ -4078,7 +4197,6 @@ controller_interface::return_type ControllerManager::check_following_controllers
     }
     else
     {
-      // Check if following controller is in 'from' chained mode list and remove it, if so
       auto found_it = std::find(
         switch_params_.from_chained_mode_request.begin(),
         switch_params_.from_chained_mode_request.end(), following_ctrl_it->info.name);
@@ -4156,17 +4274,6 @@ controller_interface::return_type ControllerManager::check_preceding_controllers
       }
     }
   }
-
-  // TODO(destogl): this should be discussed how to it the best - just a placeholder for now
-  // else if (
-  //  strictness ==
-  //  controller_manager_msgs::srv::SwitchController::Request::MANIPULATE_CONTROLLERS_CHAIN)
-  // {
-  // // insert to the begin of activate request list to be activated before preceding
-  // controller
-  //   switch_params_.activate_request.insert(switch_params_.activate_request.begin(),
-  //   preceding_ctrl_name);
-  // }
 
   return controller_interface::return_type::OK;
 }
@@ -4338,7 +4445,8 @@ void ControllerManager::publish_activity()
   status_msg.header.stamp = get_clock()->now();
   {
     // lock controllers
-    std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+    std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+      rt_controllers_wrapper_.controllers_lock_);
     const std::vector<ControllerSpec> & controllers =
       rt_controllers_wrapper_.get_updated_list(guard);
     for (const auto & controller : controllers)
@@ -4386,7 +4494,7 @@ controller_interface::return_type ControllerManager::check_for_interfaces_availa
     const auto cmd_itf_cfg = controller_it->c->command_interface_configuration();
     const auto controller_cmd_interfaces =
       (cmd_itf_cfg.type == controller_interface::interface_configuration_type::INDIVIDUAL)
-        ? cmd_itf_cfg.names
+        ? get_command_interfaces_names(controller_it->c, resource_manager_)
         : controller_it->info.claimed_interfaces;
     for (const auto & cmd_itf : controller_cmd_interfaces)
     {
@@ -4483,7 +4591,8 @@ void ControllerManager::controller_activity_diagnostic_callback(
     }
   }
   // lock controllers
-  std::lock_guard<std::recursive_mutex> guard(rt_controllers_wrapper_.controllers_lock_);
+  std::lock_guard<RTControllerListWrapper::controllers_lock_type> guard(
+    rt_controllers_wrapper_.controllers_lock_);
   const std::vector<ControllerSpec> & controllers = rt_controllers_wrapper_.get_updated_list(guard);
   bool all_active = true;
   const std::string periodicity_suffix = ".periodicity";
@@ -4495,17 +4604,6 @@ void ControllerManager::controller_activity_diagnostic_callback(
     *params_ = cm_param_listener_->get_params();
     overruns_print_warnings_.store(params_->overruns.print_warnings, std::memory_order_relaxed);
   }
-
-  auto make_stats_string =
-    [](const auto & statistics_data, const std::string & measurement_unit) -> std::string
-  {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2);
-    oss << "Avg: " << statistics_data.average << " [" << statistics_data.min << " - "
-        << statistics_data.max << "] " << measurement_unit
-        << ", StdDev: " << statistics_data.standard_deviation;
-    return oss.str();
-  };
 
   // Variable to define the overall status of the controller diagnostics
   auto level = diagnostic_msgs::msg::DiagnosticStatus::OK;
@@ -4527,6 +4625,9 @@ void ControllerManager::controller_activity_diagnostic_callback(
       const auto exec_time_stats = controllers[i].execution_time_statistics->get_statistics();
       stat.add(
         controllers[i].info.name + exec_time_suffix, make_stats_string(exec_time_stats, "us"));
+      const auto judged_exec_time_stats = report_and_select_recent(
+        stat, controllers[i].info.name + exec_time_suffix + ".recent", exec_time_stats,
+        controllers[i].recent_execution_time_statistics.get(), "us");
       const bool publish_periodicity_stats =
         is_async || (controllers[i].c->get_update_rate() != this->get_update_rate());
       if (publish_periodicity_stats)
@@ -4535,12 +4636,16 @@ void ControllerManager::controller_activity_diagnostic_callback(
           controllers[i].info.name + periodicity_suffix,
           make_stats_string(periodicity_stats, "Hz") +
             " -> Desired : " + std::to_string(controllers[i].c->get_update_rate()) + " Hz");
+        const auto judged_periodicity_stats = report_and_select_recent(
+          stat, controllers[i].info.name + periodicity_suffix + ".recent", periodicity_stats,
+          controllers[i].recent_periodicity_statistics.get(), "Hz");
         const double periodicity_error = std::abs(
-          periodicity_stats.average - static_cast<double>(controllers[i].c->get_update_rate()));
+          judged_periodicity_stats.average -
+          static_cast<double>(controllers[i].c->get_update_rate()));
         if (
           periodicity_error >
             params_->diagnostics.threshold.controllers.periodicity.mean_error.error ||
-          periodicity_stats.standard_deviation >
+          judged_periodicity_stats.standard_deviation >
             params_->diagnostics.threshold.controllers.periodicity.standard_deviation.error)
         {
           level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
@@ -4549,7 +4654,7 @@ void ControllerManager::controller_activity_diagnostic_callback(
         else if (
           periodicity_error >
             params_->diagnostics.threshold.controllers.periodicity.mean_error.warn ||
-          periodicity_stats.standard_deviation >
+          judged_periodicity_stats.standard_deviation >
             params_->diagnostics.threshold.controllers.periodicity.standard_deviation.warn)
         {
           if (level != diagnostic_msgs::msg::DiagnosticStatus::ERROR)
@@ -4561,18 +4666,18 @@ void ControllerManager::controller_activity_diagnostic_callback(
       }
       const double max_exp_exec_time = is_async ? 1.e6 / controllers[i].c->get_update_rate() : 0.0;
       if (
-        (exec_time_stats.average - max_exp_exec_time) >
+        (judged_exec_time_stats.average - max_exp_exec_time) >
           params_->diagnostics.threshold.controllers.execution_time.mean_error.error ||
-        exec_time_stats.standard_deviation >
+        judged_exec_time_stats.standard_deviation >
           params_->diagnostics.threshold.controllers.execution_time.standard_deviation.error)
       {
         level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
         high_exec_time_controllers.push_back(controllers[i].info.name);
       }
       else if (
-        (exec_time_stats.average - max_exp_exec_time) >
+        (judged_exec_time_stats.average - max_exp_exec_time) >
           params_->diagnostics.threshold.controllers.execution_time.mean_error.warn ||
-        exec_time_stats.standard_deviation >
+        judged_exec_time_stats.standard_deviation >
           params_->diagnostics.threshold.controllers.execution_time.standard_deviation.warn)
       {
         if (level != diagnostic_msgs::msg::DiagnosticStatus::ERROR)
@@ -4676,17 +4781,6 @@ void ControllerManager::hardware_components_diagnostic_callback(
     overruns_print_warnings_.store(params_->overruns.print_warnings, std::memory_order_relaxed);
   }
 
-  auto make_stats_string =
-    [](const auto & statistics_data, const std::string & measurement_unit) -> std::string
-  {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(2);
-    oss << "Avg: " << statistics_data.average << " [" << statistics_data.min << " - "
-        << statistics_data.max << "] " << measurement_unit
-        << ", StdDev: " << statistics_data.standard_deviation;
-    return oss.str();
-  };
-
   // Variable to define the overall status of the controller diagnostics
   auto level = diagnostic_msgs::msg::DiagnosticStatus::OK;
 
@@ -4696,21 +4790,12 @@ void ControllerManager::hardware_components_diagnostic_callback(
   for (const auto & [component_name, component_info] : hw_components_info)
   {
     stat.add(component_name + state_suffix, component_info.state.label());
-    if (component_info.state.id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE)
-    {
-      all_active = false;
-    }
-    else
-    {
-      atleast_one_hw_active = true;
-    }
     if (component_info.state.id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE)
     {
-      auto update_stats =
-        [&bad_periodicity_async_hw, &high_exec_time_hw, &stat, &make_stats_string, this](
-          const std::string & comp_name, const auto & statistics,
-          const std::string & statistics_type_suffix, auto & diag_level, const auto & comp_info,
-          const auto & params)
+      auto update_stats = [&bad_periodicity_async_hw, &high_exec_time_hw, &stat, this](
+                            const std::string & comp_name, const auto & statistics,
+                            const std::string & statistics_type_suffix, auto & diag_level,
+                            const auto & comp_info, const auto & params)
       {
         if (!statistics)
         {
@@ -4724,6 +4809,9 @@ void ControllerManager::hardware_components_diagnostic_callback(
         stat.add(
           comp_name + statistics_type_suffix + exec_time_suffix,
           make_stats_string(exec_time_stats, "us"));
+        const auto judged_exec_time_stats = report_and_select_recent(
+          stat, comp_name + statistics_type_suffix + exec_time_suffix + ".recent", exec_time_stats,
+          statistics->recent_execution_time.get(), "us");
         const bool publish_periodicity_stats =
           is_async || (comp_info.rw_rate != this->get_update_rate());
         if (publish_periodicity_stats)
@@ -4732,13 +4820,17 @@ void ControllerManager::hardware_components_diagnostic_callback(
             comp_name + statistics_type_suffix + periodicity_suffix,
             make_stats_string(periodicity_stats, "Hz") +
               " -> Desired : " + std::to_string(comp_info.rw_rate) + " Hz");
+          const auto judged_periodicity_stats = report_and_select_recent(
+            stat, comp_name + statistics_type_suffix + periodicity_suffix + ".recent",
+            periodicity_stats, statistics->recent_periodicity.get(), "Hz");
           const double periodicity_error =
-            std::abs(periodicity_stats.average - static_cast<double>(comp_info.rw_rate));
+            std::abs(judged_periodicity_stats.average - static_cast<double>(comp_info.rw_rate));
           if (
             periodicity_error >
               params->diagnostics.threshold.hardware_components.periodicity.mean_error.error ||
-            periodicity_stats.standard_deviation > params->diagnostics.threshold.hardware_components
-                                                     .periodicity.standard_deviation.error)
+            judged_periodicity_stats.standard_deviation >
+              params->diagnostics.threshold.hardware_components.periodicity.standard_deviation
+                .error)
           {
             diag_level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
             ros2_control::add_item(bad_periodicity_async_hw, comp_name);
@@ -4746,7 +4838,7 @@ void ControllerManager::hardware_components_diagnostic_callback(
           else if (
             periodicity_error >
               params->diagnostics.threshold.hardware_components.periodicity.mean_error.warn ||
-            periodicity_stats.standard_deviation >
+            judged_periodicity_stats.standard_deviation >
               params->diagnostics.threshold.hardware_components.periodicity.standard_deviation.warn)
           {
             if (diag_level != diagnostic_msgs::msg::DiagnosticStatus::ERROR)
@@ -4759,19 +4851,21 @@ void ControllerManager::hardware_components_diagnostic_callback(
         const double max_exp_exec_time =
           is_async ? 1.e6 / static_cast<double>(comp_info.rw_rate) : 0.0;
         if (
-          (exec_time_stats.average - max_exp_exec_time) >
+          (judged_exec_time_stats.average - max_exp_exec_time) >
             params->diagnostics.threshold.hardware_components.execution_time.mean_error.error ||
-          exec_time_stats.standard_deviation > params->diagnostics.threshold.hardware_components
-                                                 .execution_time.standard_deviation.error)
+          judged_exec_time_stats.standard_deviation >
+            params->diagnostics.threshold.hardware_components.execution_time.standard_deviation
+              .error)
         {
           diag_level = diagnostic_msgs::msg::DiagnosticStatus::ERROR;
           high_exec_time_hw.push_back(comp_name);
         }
         else if (
-          (exec_time_stats.average - max_exp_exec_time) >
+          (judged_exec_time_stats.average - max_exp_exec_time) >
             params->diagnostics.threshold.hardware_components.execution_time.mean_error.warn ||
-          exec_time_stats.standard_deviation > params->diagnostics.threshold.hardware_components
-                                                 .execution_time.standard_deviation.warn)
+          judged_exec_time_stats.standard_deviation >
+            params->diagnostics.threshold.hardware_components.execution_time.standard_deviation
+              .warn)
         {
           if (diag_level != diagnostic_msgs::msg::DiagnosticStatus::ERROR)
           {
@@ -4828,6 +4922,29 @@ void ControllerManager::controller_manager_diagnostic_callback(
     periodicity_stat_name + ".standard_deviation", std::to_string(cm_stats.standard_deviation));
   stat.add(periodicity_stat_name + ".min", std::to_string(cm_stats.min));
   stat.add(periodicity_stat_name + ".max", std::to_string(cm_stats.max));
+
+  // With a window, the level is judged on the recent statistics, so that an old outlier (e.g. a
+  // slow cycle at bring-up) doesn't hold the diagnostic in WARN/ERROR for the rest of the run
+  auto judged_stats = cm_stats;
+  if (recent_periodicity_stats_.is_enabled())
+  {
+    const auto recent_stats = recent_periodicity_stats_.get_statistics();
+    const std::string recent_stat_name = periodicity_stat_name + ".recent";
+    stat.add(
+      recent_stat_name + ".window_duration",
+      std::to_string(recent_periodicity_stats_.get_window_duration()));
+    stat.add(recent_stat_name + ".sample_count", std::to_string(recent_stats.sample_count));
+    stat.add(recent_stat_name + ".average", std::to_string(recent_stats.average));
+    stat.add(
+      recent_stat_name + ".standard_deviation", std::to_string(recent_stats.standard_deviation));
+    stat.add(recent_stat_name + ".min", std::to_string(recent_stats.min));
+    stat.add(recent_stat_name + ".max", std::to_string(recent_stats.max));
+    if (recent_stats.sample_count > 0)
+    {
+      judged_stats = recent_stats;
+    }
+  }
+
   if (is_resource_manager_initialized())
   {
     stat.summary(diagnostic_msgs::msg::DiagnosticStatus::OK, "Controller Manager is running");
@@ -4847,14 +4964,14 @@ void ControllerManager::controller_manager_diagnostic_callback(
     }
   }
 
-  const double periodicity_error = std::abs(cm_stats.average - get_update_rate());
+  const double periodicity_error = std::abs(judged_stats.average - get_update_rate());
   const std::string diag_summary = fmt::format(
     FMT_COMPILE("Controller Manager has bad periodicity : {} Hz. Expected consistent {} Hz"),
-    cm_stats.average, get_update_rate());
+    judged_stats.average, get_update_rate());
   if (
     periodicity_error >
       params_->diagnostics.threshold.controller_manager.periodicity.mean_error.error ||
-    cm_stats.standard_deviation >
+    judged_stats.standard_deviation >
       params_->diagnostics.threshold.controller_manager.periodicity.standard_deviation.error)
   {
     stat.mergeSummary(diagnostic_msgs::msg::DiagnosticStatus::ERROR, diag_summary);
@@ -4862,7 +4979,7 @@ void ControllerManager::controller_manager_diagnostic_callback(
   else if (
     periodicity_error >
       params_->diagnostics.threshold.controller_manager.periodicity.mean_error.warn ||
-    cm_stats.standard_deviation >
+    judged_stats.standard_deviation >
       params_->diagnostics.threshold.controller_manager.periodicity.standard_deviation.warn)
   {
     stat.mergeSummary(diagnostic_msgs::msg::DiagnosticStatus::WARN, diag_summary);
@@ -5021,47 +5138,13 @@ void ControllerManager::build_controllers_topology_info(
 rclcpp::NodeOptions ControllerManager::determine_controller_node_options(
   const ControllerSpec & controller) const
 {
-  auto check_for_element = [](const auto & list, const auto & element)
-  { return std::find(list.begin(), list.end(), element) != list.end(); };
-
   rclcpp::NodeOptions controller_node_options = controller.c->define_custom_node_options();
   std::vector<std::string> node_options_arguments = controller_node_options.arguments();
 
-  for (const std::string & arg : cm_node_options_.arguments())
-  {
-    if (
-      arg.find("__ns") != std::string::npos || arg.find("__node") != std::string::npos ||
-      arg.find("robot_description") != std::string::npos)
-    {
-      if (
-        node_options_arguments.back() == RCL_REMAP_FLAG ||
-        node_options_arguments.back() == RCL_SHORT_REMAP_FLAG ||
-        node_options_arguments.back() == RCL_PARAM_FLAG ||
-        node_options_arguments.back() == RCL_SHORT_PARAM_FLAG)
-      {
-        node_options_arguments.pop_back();
-      }
-      continue;
-    }
-
-    node_options_arguments.push_back(arg);
-  }
-
-  // Add deprecation notice if the arguments are from the controller_manager node
-  if (
-    check_for_element(node_options_arguments, RCL_REMAP_FLAG) ||
-    check_for_element(node_options_arguments, RCL_SHORT_REMAP_FLAG))
-  {
-    RCLCPP_WARN(
-      get_logger(),
-      "The use of remapping arguments to the controller_manager node is deprecated. Please use the "
-      "'--controller-ros-args' argument of the spawner to pass remapping arguments to the "
-      "controller node.");
-  }
-
+  // add parameter files specified in controller's info
   for (const auto & parameters_file : controller.info.parameters_files)
   {
-    if (!check_for_element(node_options_arguments, RCL_ROS_ARGS_FLAG))
+    if (!ros2_control::has_item(node_options_arguments, std::string(RCL_ROS_ARGS_FLAG)))
     {
       node_options_arguments.push_back(RCL_ROS_ARGS_FLAG);
     }
@@ -5072,7 +5155,7 @@ rclcpp::NodeOptions ControllerManager::determine_controller_node_options(
   // ensure controller's `use_sim_time` parameter matches controller_manager's
   if (use_sim_time_)
   {
-    if (!check_for_element(node_options_arguments, RCL_ROS_ARGS_FLAG))
+    if (!ros2_control::has_item(node_options_arguments, std::string(RCL_ROS_ARGS_FLAG)))
     {
       node_options_arguments.push_back(RCL_ROS_ARGS_FLAG);
     }
@@ -5080,10 +5163,9 @@ rclcpp::NodeOptions ControllerManager::determine_controller_node_options(
     node_options_arguments.push_back("use_sim_time:=true");
   }
 
-  // Add options parsed through the spawner
   if (
     !controller.info.node_options_args.empty() &&
-    !check_for_element(controller.info.node_options_args, RCL_ROS_ARGS_FLAG))
+    !ros2_control::has_item(controller.info.node_options_args, std::string(RCL_ROS_ARGS_FLAG)))
   {
     node_options_arguments.push_back(RCL_ROS_ARGS_FLAG);
   }
@@ -5092,16 +5174,12 @@ rclcpp::NodeOptions ControllerManager::determine_controller_node_options(
     node_options_arguments.push_back(arg);
   }
 
-  std::string arguments;
-  arguments.reserve(1000);
-  for (const auto & arg : node_options_arguments)
-  {
-    arguments.append(arg);
-    arguments.append(" ");
-  }
-  RCLCPP_INFO(
-    get_logger(), "Controller '%s' node arguments: %s", controller.info.name.c_str(),
-    arguments.c_str());
+  RCLCPP_INFO_EXPRESSION(
+    get_logger(), !node_options_arguments.empty(), "%s",
+    fmt::format(
+      FMT_COMPILE("Controller '{}' node arguments: '{}'"), controller.info.name,
+      fmt::join(node_options_arguments, " "))
+      .c_str());
 
   controller_node_options = controller_node_options.arguments(node_options_arguments);
   controller_node_options.use_global_arguments(false);

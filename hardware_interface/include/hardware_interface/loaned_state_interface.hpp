@@ -16,7 +16,6 @@
 #define HARDWARE_INTERFACE__LOANED_STATE_INTERFACE_HPP_
 
 #include <functional>
-#include <limits>
 #include <optional>
 #include <string>
 #include <thread>
@@ -31,30 +30,46 @@ class LoanedStateInterface
 public:
   using Deleter = std::function<void(void)>;
 
-  [[deprecated("Replaced by the new version using shared_ptr")]] explicit LoanedStateInterface(
-    const StateInterface & state_interface)
-  : LoanedStateInterface(state_interface, nullptr)
-  {
-  }
-
-  [[deprecated("Replaced by the new version using shared_ptr")]] LoanedStateInterface(
-    const StateInterface & state_interface, Deleter && deleter)
-  : state_interface_(state_interface),
-    deleter_(std::forward<Deleter>(deleter)),
-    interface_name_(state_interface.get_name())
-  {
-  }
-
   explicit LoanedStateInterface(StateInterface::ConstSharedPtr state_interface)
   : LoanedStateInterface(state_interface, nullptr)
   {
   }
 
   explicit LoanedStateInterface(StateInterface::ConstSharedPtr state_interface, Deleter && deleter)
-  : state_interface_(*state_interface),
-    interface_name_(state_interface->get_name()),
+  : LoanedStateInterface(
+      state_interface, state_interface->get_name(), std::forward<Deleter>(deleter))
+  {
+  }
+
+  /**
+   * @brief Loan @p state_interface to a controller under the name @p alias_name.
+   *
+   * get_name(), get_prefix_name() and get_interface_name() report @p alias_name, so a controller
+   * that asked for "joint1/effort" finds its loan even when the controller manager remapped it to
+   * "joint1/torque". Values are read from and written to @p state_interface. If @p alias_name
+   * differs from the handle name, the prefix and interface name are split at its last '/'.
+   *
+   * @param state_interface The underlying handle.
+   * @param alias_name The full name the controller requested.
+   * @param deleter Called on destruction to release the claim.
+   */
+  explicit LoanedStateInterface(
+    StateInterface::ConstSharedPtr state_interface, const std::string & alias_name,
+    Deleter && deleter)
+  : state_interface_(state_interface),
+    interface_name_(alias_name),
     deleter_(std::forward<Deleter>(deleter))
   {
+    // without an alias the getters read the handle's names, so no strings are copied here
+    if (alias_name == state_interface->get_name())
+    {
+      return;
+    }
+    is_alias_ = true;
+    const auto pos = alias_name.rfind('/');
+    // npos + 1 wraps to 0, so a name without '/' becomes the interface name with an empty prefix
+    prefix_name_ = (pos == std::string::npos) ? std::string() : alias_name.substr(0, pos);
+    short_interface_name_ = alias_name.substr(pos + 1);
   }
 
   LoanedStateInterface(const LoanedStateInterface & other) = delete;
@@ -63,51 +78,42 @@ public:
 
   virtual ~LoanedStateInterface()
   {
-    auto logger = rclcpp::get_logger(interface_name_);
-    RCLCPP_WARN_EXPRESSION(
-      logger,
-      (get_value_statistics_.failed_counter > 0 || get_value_statistics_.timeout_counter > 0),
-      "LoanedStateInterface %s has %u (%.4f %%) timeouts and %u (%.4f %%) missed calls out of %u "
-      "get_value calls",
-      interface_name_.c_str(), get_value_statistics_.timeout_counter,
-      (get_value_statistics_.timeout_counter * 100.0) / get_value_statistics_.total_counter,
-      get_value_statistics_.failed_counter,
-      (get_value_statistics_.failed_counter * 100.0) / get_value_statistics_.total_counter,
-      get_value_statistics_.total_counter);
+    if (state_interface_)
+    {
+      auto logger = rclcpp::get_logger(interface_name_);
+      RCLCPP_WARN_EXPRESSION(
+        logger,
+        (get_value_statistics_.failed_counter > 0 || get_value_statistics_.timeout_counter > 0),
+        "LoanedStateInterface %s has %u (%.4f %%) timeouts and %u (%.4f %%) missed calls out of %u "
+        "get_value calls",
+        interface_name_.c_str(), get_value_statistics_.timeout_counter,
+        (get_value_statistics_.timeout_counter * 100.0) / get_value_statistics_.total_counter,
+        get_value_statistics_.failed_counter,
+        (get_value_statistics_.failed_counter * 100.0) / get_value_statistics_.total_counter,
+        get_value_statistics_.total_counter);
+    }
     if (deleter_)
     {
       deleter_();
     }
   }
 
-  const std::string & get_name() const { return state_interface_.get_name(); }
+  /// Name of the interface as the controller requested it; differs from get_handle_name() when
+  /// remapped.
+  const std::string & get_name() const { return interface_name_; }
 
-  const std::string & get_interface_name() const { return state_interface_.get_interface_name(); }
-
-  [[deprecated(
-    "Replaced by get_name method, which is semantically more correct")]] const std::string
-  get_full_name() const
+  const std::string & get_interface_name() const
   {
-    return state_interface_.get_name();
+    return is_alias_ ? short_interface_name_ : state_interface_->get_interface_name();
   }
 
-  const std::string & get_prefix_name() const { return state_interface_.get_prefix_name(); }
-
-  [[deprecated(
-    "Use std::optional<T> get_optional() instead to retrieve the value. This method will be "
-    "removed by the ROS 2 Kilted Kaiju release.")]]
-  double get_value() const
+  const std::string & get_prefix_name() const
   {
-    std::optional<double> opt_value = get_optional();
-    if (opt_value.has_value())
-    {
-      return opt_value.value();
-    }
-    else
-    {
-      return std::numeric_limits<double>::quiet_NaN();
-    }
+    return is_alias_ ? prefix_name_ : state_interface_->get_prefix_name();
   }
+
+  /// Name of the underlying handle that is actually read or written.
+  const std::string & get_handle_name() const { return state_interface_->get_name(); }
 
   /**
    * @brief Get the value of the state interface.
@@ -130,7 +136,7 @@ public:
     do
     {
       ++get_value_statistics_.total_counter;
-      const std::optional<T> data = state_interface_.get_optional<T>();
+      const std::optional<T> data = state_interface_->get_optional<T>();
       if (data.has_value())
       {
         return data;
@@ -145,45 +151,25 @@ public:
   }
 
   /**
-   * @brief Get the value of the state interface.
-   * @tparam T The type of the value to be retrieved.
-   * @param value The value of the state interface.
-   * @param max_tries The maximum number of tries to get the value.
-   * @return true if the value is accessed successfully, false otherwise.
-   *
-   * @note The method is thread-safe and non-blocking.
-   * @note When different threads access the same handle at same instance, and if they are unable to
-   * lock the handle to access the value, the handle returns false. If the operation is successful,
-   * the value is updated and returns true.
-   * @note The method will try to get the value max_tries times before returning false. The method
-   * will yield the thread between tries. If the value is retrieved successfully, the method updates
-   * the value and returns true immediately.
-   */
-  template <typename T>
-  [[deprecated(
-    "Use std::optional<T> get_optional() instead to retrieve the value. This method will be "
-    "removed by the ROS 2 Kilted Kaiju release.")]] [[nodiscard]] bool
-  get_value(T & value, unsigned int max_tries = 10) const
-  {
-    const auto opt_value = get_optional<T>(max_tries);
-    if (opt_value.has_value())
-    {
-      value = opt_value.value();
-      return true;
-    }
-    return false;
-  }
-
-  /**
    * @brief Get the data type of the state interface.
    * @return The data type of the state interface.
    */
-  HandleDataType get_data_type() const { return state_interface_.get_data_type(); }
+  HandleDataType get_data_type() const { return state_interface_->get_data_type(); }
+
+  /**
+   * @brief Check if the state interface can be casted to double.
+   * @return True if the state interface can be casted to double, false otherwise.
+   */
+  bool is_castable_to_double() const { return state_interface_->is_castable_to_double(); }
 
 protected:
-  const StateInterface & state_interface_;
-  Deleter deleter_;
+  StateInterface::ConstSharedPtr state_interface_;
   std::string interface_name_;
+  // only set for an alias; otherwise the getters read the handle
+  bool is_alias_ = false;
+  std::string prefix_name_;
+  std::string short_interface_name_;
+  Deleter deleter_;
 
 private:
   struct HandleRTStatistics

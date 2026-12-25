@@ -25,6 +25,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -47,7 +49,50 @@ struct ControllerInterfaceBase::ControllerInterfaceBaseImpl
   std::atomic_bool skip_async_triggers_ = false;
   ControllerUpdateStats trigger_stats_;
   mutable std::atomic<uint8_t> lifecycle_id_ = lifecycle_msgs::msg::State::PRIMARY_STATE_UNKNOWN;
+  std::unordered_map<std::string, std::string> command_interfaces_remap_;
+  std::unordered_map<std::string, std::string> state_interfaces_remap_;
 };
+
+namespace
+{
+/// Parse "<requested>:=<target>" entries; returns false and logs on malformed or duplicate keys.
+bool parse_remap(
+  const rclcpp::Logger & logger, const std::string & param_name,
+  const std::vector<std::string> & entries, std::unordered_map<std::string, std::string> & remap)
+{
+  remap.clear();
+  constexpr std::string_view separator = ":=";
+  for (const auto & entry : entries)
+  {
+    const auto pos = entry.find(separator);
+    const auto target_pos = pos + separator.size();
+    // the target must be '<prefix>/<interface>', as the controller manager splits it at '/'
+    if (
+      pos == std::string::npos || pos == 0 || target_pos >= entry.size() ||
+      entry.find('/', target_pos) == std::string::npos || entry[target_pos] == '/' ||
+      entry.back() == '/')
+    {
+      RCLCPP_ERROR(
+        logger, "Invalid entry '%s' in '%s', expected '<requested>:=<prefix>/<interface>'.",
+        entry.c_str(), param_name.c_str());
+      return false;
+    }
+    const auto [it, inserted] =
+      remap.emplace(entry.substr(0, pos), entry.substr(pos + separator.size()));
+    if (!inserted)
+    {
+      RCLCPP_ERROR(
+        logger, "Interface '%s' is remapped more than once in '%s'.", it->first.c_str(),
+        param_name.c_str());
+      return false;
+    }
+    RCLCPP_INFO(
+      logger, "Remapping '%s' to '%s' (%s).", it->first.c_str(), it->second.c_str(),
+      param_name.c_str());
+  }
+  return true;
+}
+}  // namespace
 
 ControllerInterfaceBase::ControllerInterfaceBase()
 : impl_(std::make_unique<ControllerInterfaceBaseImpl>())
@@ -114,7 +159,7 @@ return_type ControllerInterfaceBase::init(
     // With automatically_declare_parameters_from_overrides, the overrides are already declared
     // without the generated descriptors, and the ParamListener skips declared parameters.
     // Undeclare them so that it declares them again from the overrides, with its descriptors.
-    for (const auto & name : {"update_rate", "is_async", "thread_priority", "type"})
+    for (const auto & name : {"update_rate", "is_async", "type"})
     {
       if (impl_->node_->has_parameter(name))
       {
@@ -220,14 +265,6 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
 {
   impl_->lifecycle_id_.store(this->get_lifecycle_state().id(), std::memory_order_release);
   auto & params = impl_->ctrl_itf_params_;
-  // TODO(destogl): this should actually happen in "on_configure" but I am not sure how to get
-  // overrides correctly in combination with std::bind. The goal is to have the following calls:
-  // 1. CM: controller.get_node()->configure()
-  // 2. LifecycleNode: ControllerInterfaceBase::on_configure()
-  // 3. ControllerInterfaceBase: <controller>::on_configure()
-  // Then we don't need to do state-machine related checks.
-  //
-  // Other solution is to add check into the LifecycleNode if a transition is valid to trigger
   const auto base_params = impl_->param_listener_->get_params();
   if (get_lifecycle_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED)
   {
@@ -274,21 +311,23 @@ const rclcpp_lifecycle::State & ControllerInterfaceBase::configure()
       }
     }
     impl_->is_async_ = base_params.is_async;
+
+    const auto & logger = get_node()->get_logger();
+    if (
+      !parse_remap(
+        logger, "remap.command_interfaces", base_params.remap.command_interfaces,
+        impl_->command_interfaces_remap_) ||
+      !parse_remap(
+        logger, "remap.state_interfaces", base_params.remap.state_interfaces,
+        impl_->state_interfaces_remap_))
+    {
+      return get_lifecycle_state();
+    }
   }
   if (impl_->is_async_)
   {
     realtime_tools::AsyncFunctionHandlerParams async_params;
     async_params.thread_priority = 50;  // default value
-    const int thread_priority_param = static_cast<int>(base_params.thread_priority);
-    if (thread_priority_param >= 0 && thread_priority_param <= 99)
-    {
-      async_params.thread_priority = thread_priority_param;
-      RCLCPP_WARN(
-        get_node()->get_logger(),
-        "The parsed 'thread_priority' parameter will be deprecated and not be functional from "
-        "ROS 2 Lyrical Luth release. Please use the 'async_parameters.thread_priority' parameter "
-        "instead.");
-    }
     async_params.initialize(impl_->node_, "async_parameters.");
     if (async_params.scheduling_policy == realtime_tools::AsyncSchedulingPolicy::DETACHED)
     {
@@ -481,6 +520,18 @@ void ControllerInterfaceBase::enable_introspection(bool enable)
   {
     stats_registrations_.disableAll();
   }
+}
+
+const std::unordered_map<std::string, std::string> &
+ControllerInterfaceBase::get_command_interfaces_remap() const
+{
+  return impl_->command_interfaces_remap_;
+}
+
+const std::unordered_map<std::string, std::string> &
+ControllerInterfaceBase::get_state_interfaces_remap() const
+{
+  return impl_->state_interfaces_remap_;
 }
 
 }  // namespace controller_interface
