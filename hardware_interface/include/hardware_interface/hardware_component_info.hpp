@@ -23,22 +23,10 @@
 #include <string>
 #include <vector>
 
-#include "rclcpp/time.hpp"
 #include "rclcpp_lifecycle/state.hpp"
 
-#include "hardware_interface/types/statistics_types.hpp"
 namespace hardware_interface
 {
-struct HardwareComponentStatisticsData
-{
-  ros2_control::MovingAverageStatisticsData execution_time;
-  ros2_control::MovingAverageStatisticsData periodicity;
-  /// Shared with the component's collector, which updates it in the component's own (possibly
-  /// async) read/write cycle. Disabled when no window duration is configured.
-  std::shared_ptr<ros2_control::TimeWindowStatistics> recent_periodicity = nullptr;
-  /// Execution time (in us) over the recent window, shared like recent_periodicity
-  std::shared_ptr<ros2_control::TimeWindowStatistics> recent_execution_time = nullptr;
-};
 /// Hardware Component Information
 /**
  * This struct contains information about a given hardware component.
@@ -51,17 +39,8 @@ struct HardwareComponentInfo
   /// Component "classification": "actuator", "sensor" or "system"
   std::string type;
 
-  /// Component group
-  std::string group;
-
-  /// Component pluginlib plugin name.
-  std::string plugin_name;
-
-  /// Component is async
-  bool is_async;
-
-  //// read/write rate
-  unsigned int rw_rate;
+  /// Component class type.
+  std::string class_type;
 
   /// Component current state.
   rclcpp_lifecycle::State state;
@@ -71,12 +50,6 @@ struct HardwareComponentInfo
 
   /// List of provided command interfaces by the component.
   std::vector<std::string> command_interfaces;
-
-  /// Read cycle statistics of the component.
-  std::shared_ptr<HardwareComponentStatisticsData> read_statistics = nullptr;
-
-  /// Write cycle statistics of the component.
-  std::shared_ptr<HardwareComponentStatisticsData> write_statistics = nullptr;
 };
 
 }  // namespace hardware_interface

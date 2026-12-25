@@ -15,7 +15,10 @@
 #ifndef TEST_CONTROLLER_FAILED_ACTIVATE__TEST_CONTROLLER_FAILED_ACTIVATE_HPP_
 #define TEST_CONTROLLER_FAILED_ACTIVATE__TEST_CONTROLLER_FAILED_ACTIVATE_HPP_
 
-#include "controller_interface/controller_interface.hpp"
+#include <memory>
+#include <string>
+
+#include "controller_manager/controller_manager.hpp"
 
 namespace test_controller_failed_activate
 {
