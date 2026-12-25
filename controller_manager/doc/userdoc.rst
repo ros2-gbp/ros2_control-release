@@ -55,6 +55,16 @@ Parameters
 .. generate_parameter_library_default::
   ../src/controller_manager_parameters.yaml
 
+Controller Parameters
+^^^^^^^^^^^^^^^^^^^^^
+
+The following parameters are declared by ``controller_interface`` on the node of every controller,
+independent of whether it runs synchronously or :ref:`asynchronously <running_controllers_asynchronously>`.
+``update_rate`` and ``is_async`` are read during the configure transition; ``type`` is declared read-only for documentation and validation of the parameter file only.
+
+.. generate_parameter_library_details::
+  ../../controller_interface/src/controller_interface_parameters.yaml
+
 
 Determinism
 -----------
@@ -265,6 +275,7 @@ There are two scripts to interact with controller manager from launch files:
 
     $ ros2 run controller_manager spawner -h
     usage: spawner [-h] [-c CONTROLLER_MANAGER] [-p PARAM_FILE] [-n NAMESPACE] [--load-only] [--inactive] [-u]
+                  [--unload-on-configure-failure | --no-unload-on-configure-failure]
                   [--controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT] [--switch-timeout SWITCH_TIMEOUT]
                   [--service-call-timeout SERVICE_CALL_TIMEOUT] [--activate-as-group]
                   [--switch-asap | --no-switch-asap] [--controller-ros-args CONTROLLER_ROS_ARGS]
@@ -288,6 +299,9 @@ There are two scripts to interact with controller manager from launch files:
       --inactive            Load and configure the controller, however do not activate them
       -u, --unload-on-kill  Wait until this application is interrupted (SIGINT or SIGTERM) and deactivate/unload
                             controllers
+      --unload-on-configure-failure, --no-unload-on-configure-failure
+                            Unload the controller if it fails to configure, so it can be spawned again with fixed
+                            parameters
       --controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT
                             Time to wait for the controller manager service to be available
       --switch-timeout SWITCH_TIMEOUT
@@ -307,6 +321,13 @@ There are two scripts to interact with controller manager from launch files:
     When launching ``spawner`` with ROS parameter files that use substitutions (for example, launch ``allow_substs=True``),
     the resolved ``--params-file`` path(s) used by the spawner node are automatically forwarded to each controller along
     with any explicit ``--param-file`` arguments passed to the spawner command.
+
+    With ``--unload-on-kill``, the first SIGINT or SIGTERM starts the deactivate/unload sequence and any further
+    SIGINT/SIGTERM is ignored until it finishes, so pressing Ctrl-C repeatedly cannot leave controllers loaded.
+
+    By default, a controller that fails to configure stays loaded in the ``unconfigured`` state; spawning it again
+    then does not reload the parameter files. With ``--unload-on-configure-failure``, the spawner unloads it before
+    exiting with an error, so it can be spawned again after the parameters are fixed.
 
 .. note::
   If a single parameter file is used for multiple controllers, the spawner will automatically forward the resolved path(s) to each controller. The following methods are recommended:
@@ -361,7 +382,7 @@ The ``spawner`` now supports per controller arguments, while parsing the argumen
     Usage: spawner [global_options] --controller <name> [controller_options] --controller <name> ...
 
     Global Options:
-    usage: spawner [-c CONTROLLER_MANAGER] [--controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT] [--switch-timeout SWITCH_TIMEOUT] [--service-call-timeout SERVICE_CALL_TIMEOUT] [--activate-as-group] [--switch-asap | --no-switch-asap] [-u] [-h]
+    usage: spawner [-c CONTROLLER_MANAGER] [--controller-manager-timeout CONTROLLER_MANAGER_TIMEOUT] [--switch-timeout SWITCH_TIMEOUT] [--service-call-timeout SERVICE_CALL_TIMEOUT] [--activate-as-group] [--switch-asap | --no-switch-asap] [-u] [--unload-on-configure-failure | --no-unload-on-configure-failure] [-h]
 
     options:
       -c CONTROLLER_MANAGER, --controller-manager CONTROLLER_MANAGER
@@ -376,6 +397,8 @@ The ``spawner`` now supports per controller arguments, while parsing the argumen
       --switch-asap, --no-switch-asap
                             Switch controllers as soon as possible
       -u, --unload-on-kill  Deactivate the active controllers and unload them on SIGINT or SIGTERM
+      --unload-on-configure-failure, --no-unload-on-configure-failure
+                            Unload the controller if it fails to configure, so it can be spawned again with fixed parameters
       -h, --help            Show help
 
     Controller Options:
@@ -467,6 +490,18 @@ The parsed controller config file can follow the same conventions as the typical
           - position
           .....
 
+The namespace can also be split across nested keys, with or without the leading slash (``/rrbot_1:`` or ``rrbot_1:``):
+
+ .. code-block:: yaml
+
+    /rrbot_1:
+      position_trajectory_controller:
+        ros__parameters:
+          type: joint_trajectory_controller/JointTrajectoryController
+          .....
+
+Entries are matched against the controller's fully qualified name with the same rules as ``rclcpp``: ``/*`` matches one namespace token and ``/**`` any number of them, anywhere in the name (e.g. ``/*/position_trajectory_controller`` or ``/rrbot_1/**/position_trajectory_controller``). When several entries match, they are applied in file order and later files override earlier ones, so the last match wins, as at runtime.
+
 ``unspawner``
 ^^^^^^^^^^^^^
 
@@ -506,6 +541,10 @@ The parsed controller config file can follow the same conventions as the typical
                             Time to wait for the controller manager
       --activate            Activates the given components. Note: Components are by default configured before activated.
       --configure           Configures the given components.
+
+After processing all requested components, the spawner exits with code 0 if every component reached the requested state.
+Missing components and failed transitions produce a nonzero exit code, including when the service
+reports success but returns a different state. The remaining components are still attempted.
 
 
 Color Output Handling
