@@ -1,0 +1,12 @@
+Source: ros-rolling-controller-manager-testing
+Section: misc
+Priority: optional
+Maintainer: "Bence Magyar" <bence.magyar.robotics@gmail.com>
+Build-Depends: debhelper (>= 9.0.0), ros-rolling-ament-cmake, ros-rolling-ament-cmake-pytest <!nocheck>, ros-rolling-ament-cmake-python, ros-rolling-ros-workspace
+Homepage: https://index.ros.org/p/controller_manager_testing/#rolling
+Standards-Version: 3.9.2
+
+Package: ros-rolling-controller-manager-testing
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, ros-rolling-controller-manager-msgs, ros-rolling-launch-testing-ros, ros-rolling-rclpy, ros-rolling-sensor-msgs, ros-rolling-ros-workspace
+Description: Helpers for launch tests of ros2_control setups, e.g., to check that controllers are running
