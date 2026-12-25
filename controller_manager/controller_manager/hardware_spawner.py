@@ -19,9 +19,8 @@ import sys
 from controller_manager import (
     list_hardware_components,
     set_hardware_component_state,
-    bcolors,
 )
-from controller_manager.controller_manager_services import ServiceNotFoundError
+from controller_manager.controller_manager_services import ServiceNotFoundError, bcolors
 
 from lifecycle_msgs.msg import State
 import rclpy
@@ -69,21 +68,23 @@ def handle_set_component_state_service_call(
         node.get_logger().info(
             f"{bcolors.OKGREEN}{action} component '{component}'. Hardware now in state: {response.state}.{bcolors.ENDC}"
         )
+        return True
     elif response.ok and not response.state == target_state:
-        node.get_logger().warn(
+        node.get_logger().warning(
             f"{bcolors.WARNING}Could not {action} component '{component}'. Service call returned ok=True, but state: {response.state} is not equal to target state '{target_state}'.{bcolors.ENDC}"
         )
     else:
-        node.get_logger().warn(
+        node.get_logger().warning(
             f"{bcolors.WARNING}Could not {action} component '{component}'. Service call failed. Wrong component name?{bcolors.ENDC}"
         )
+    return False
 
 
 def activate_component(node, controller_manager_name, component_to_activate):
     active_state = State()
     active_state.id = State.PRIMARY_STATE_ACTIVE
     active_state.label = "active"
-    handle_set_component_state_service_call(
+    return handle_set_component_state_service_call(
         node, controller_manager_name, component_to_activate, active_state, "activated"
     )
 
@@ -92,8 +93,12 @@ def configure_component(node, controller_manager_name, component_to_configure):
     inactive_state = State()
     inactive_state.id = State.PRIMARY_STATE_INACTIVE
     inactive_state.label = "inactive"
-    handle_set_component_state_service_call(
-        node, controller_manager_name, component_to_configure, inactive_state, "configured"
+    return handle_set_component_state_service_call(
+        node,
+        controller_manager_name,
+        component_to_configure,
+        inactive_state,
+        "configured",
     )
 
 
@@ -151,24 +156,32 @@ def main(args=None):
         else:
             controller_manager_name = f"/{controller_manager_name}"
 
+    success = True
     try:
         for hardware_component in hardware_components:
             if not is_hardware_component_loaded(
-                node, controller_manager_name, hardware_component, controller_manager_timeout
+                node,
+                controller_manager_name,
+                hardware_component,
+                controller_manager_timeout,
             ):
-                node.get_logger().warn(
+                node.get_logger().warning(
                     f"{bcolors.WARNING}Hardware Component is not loaded - state can not be changed.{bcolors.ENDC}"
                 )
+                success = False
             elif activate:
-                activate_component(node, controller_manager_name, hardware_component)
+                if not activate_component(node, controller_manager_name, hardware_component):
+                    success = False
             elif configure:
-                configure_component(node, controller_manager_name, hardware_component)
+                if not configure_component(node, controller_manager_name, hardware_component):
+                    success = False
             else:
                 node.get_logger().error(
                     f'{bcolors.FAIL}You need to either specify if the hardware component should be activated with the "--activate" flag or configured with the "--configure" flag{bcolors.ENDC}'
                 )
                 parser.print_help()
                 return 0
+        return 0 if success else 1
     except KeyboardInterrupt:
         pass
     except ServiceNotFoundError as err:
