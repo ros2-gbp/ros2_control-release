@@ -119,6 +119,15 @@ public:
 
   std::vector<ControllerSpec> get_loaded_controllers() const;
 
+  /// add_controller adds an already created controller to the controller manager.
+  /**
+   * On success, the controller's execution time and periodicity statistics are registered under
+   * the prefixes "<controller_name>.stats/execution_time" and
+   * "<controller_name>.stats/periodicity" in the controller manager statistics. The fields
+   * registered under each prefix are "max", "min", "average", "standard_deviation",
+   * "sample_count", and "current_value"; unload_controller unregisters them.
+   * \return the added controller, or nullptr if it couldn't be added.
+   */
   template <
     typename T, typename std::enable_if<
                   std::is_convertible<T *, controller_interface::ControllerInterfaceBase *>::value,
@@ -135,6 +144,7 @@ public:
     return add_controller_impl(controller_spec);
   }
 
+  /// Same as the add_controller overload above, but takes a prepared ControllerSpec.
   controller_interface::ControllerInterfaceBaseSharedPtr add_controller(
     const ControllerSpec & controller_spec)
   {
@@ -441,15 +451,18 @@ private:
    * controllers will be automatically added to the activate request list if they are not in the
    * deactivate request.
    * \param[in] controller_it iterator to the controller for which the following controllers are
-   * \param[out] message describing the result of the check.
    * checked.
+   * \param[in,out] visited_controllers names of the controllers already checked, which are not
+   * checked again.
+   * \param[out] message describing the result of the check.
    *
    * \returns return_type::OK if all following controllers pass the checks, otherwise
    * return_type::ERROR.
    */
   controller_interface::return_type check_following_controllers_for_activate(
     const std::vector<ControllerSpec> & controllers, int strictness,
-    const ControllersListIterator controller_it, std::string & message);
+    const ControllersListIterator controller_it, std::vector<std::string> & visited_controllers,
+    std::string & message);
 
   /// Check if all the preceding controllers will be in inactive state after controllers' switch.
   /**
